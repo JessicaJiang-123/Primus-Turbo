@@ -5,7 +5,12 @@ Blockwise vs the per-tensor kernel (gemm_fp8_kernel.py): per 128-K block, MMA in
 FRESH zero fragment `part`, then `final += part * (sa*sb)` in fp32 (software promotion),
 because gfx950 has no fp32-per-128 hardware scaled-MMA. A_scale is passed TRANSPOSED
 [Kb, M] fp32 so a lane's 4 output rows are one vec4 load; B_scale is [Nb, Kb] fp32.
-Golden: fp8_mega_golden.gemm_fp8_blockwise_eager (>=40 dB). Scale = amax/448 (dequant mult)."""
+Golden: fp8_mega_golden.gemm_fp8_blockwise_eager (>=40 dB). Scale = amax/448 (dequant mult).
+
+`gemm_fp8_blockwise_tile` is the reusable tile op (mirrors gemm_bf16_nt_tile): it takes a
+caller-allocated LDS (make_fp8_shared_storage) and per-tile absolute row/col bases, so the
+mega dispatch/combine kernels can call it after their a2a. Both the dense and grouped
+standalone kernels below are thin wrappers around it (their tests re-validate the tile)."""
 
 import functools
 import torch
@@ -33,15 +38,18 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.buffer_ops import buffer_load as _buffer_load, create_buffer_resource as _create_buf
 # isort: on
 
+BLOCK_K = 128
+
 
 class ScaleAf32:
     """A_scale [Kb, M] fp32 (transposed). Rows base_row + ti*16 + (lane//16)*4 + {0..3}
-    (== StoreCPerTensor row_local) -> one contiguous vec4 load. Returns Vec[4] fp32."""
+    (== StoreCPerTensor row_local) -> one contiguous vec4 load. Returns Vec[4] fp32.
+    `sa_stride` = M (the transposed inner dim); pass the pool total_M in the mega path."""
 
-    def __init__(self, sa_tensor, M, Kb):
-        self.M = M
+    def __init__(self, sa_tensor, sa_stride, Kb):
+        self.M = sa_stride
         self.lane = fx.thread_idx.x % 64
-        self.rsrc = _create_buf(sa_tensor, max_size=False, num_records_bytes=Kb * M * 4)
+        self.rsrc = _create_buf(sa_tensor, max_size=False, num_records_bytes=Kb * sa_stride * 4)
 
     def load(self, base_row, ti, k):
         row0 = base_row + ti * 16 + (self.lane // 16) * 4
@@ -64,10 +72,42 @@ class ScaleBf32:
         return _buffer_load(self.rsrc, idx, vec_width=1, dtype=T.f32)
 
 
-@functools.lru_cache(maxsize=128)
-def _compile_dense_blockwise(K: int, BLOCK_M: int = 256, BLOCK_N: int = 256, GROUP_M: int = 1,
-                             waves_per_eu: int = 2, num_xcd: int = 8):
-    BLOCK_K = 128
+def make_fp8_shared_storage(BLOCK_M: int, BLOCK_N: int):
+    """LDS layout for the fp8 blockwise tile (non-pipelined, single-buffered A/B halves).
+    Geometry differs from bf16 (Mfma16x16x128 + fp8 elems), so bf16 LDS can't be reused."""
+    assert BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
+    LDS_BLOCK_M = BLOCK_M // 2
+    LDS_BLOCK_N = BLOCK_N // 2
+    a_lds_size = LDS_BLOCK_M * BLOCK_K
+    b_lds_size = LDS_BLOCK_N * BLOCK_K
+
+    @fx.struct
+    class SharedStorage:
+        A_lds_0: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        A_lds_1: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
+        B_lds_0: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+        B_lds_1: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+
+    return SharedStorage
+
+
+def gemm_fp8_blockwise_tile(
+    A, B_T, C, A_scale, B_scale, lds, *,
+    a_row_base,     # abs first row in A / A_scale for this tile
+    b_row_base,     # abs first row in B_T (= group_idx*N + block_n*BLOCK_N)
+    col_base,       # abs first col in C (= block_n*BLOCK_N); also picks B_scale N-block
+    m_bound,        # store row upper bound (c_m dense / m_end grouped)
+    n_bound,        # store col bound (c_n / N)
+    group_idx,      # expert index for B_scale (0 for dense)
+    K, BLOCK_M, BLOCK_N,
+    sa_stride,      # A_scale inner stride (M dense / total_M grouped)
+    Nb,             # B_scale N-block count
+    b_total_rows,   # rows in B_T for buffer nrec bound (c_n dense / G*N grouped)
+    b_scale_groups=1,  # G: expert count for B_scale [G,Nb,Kb] buffer bound
+):
+    """Non-pipelined blockwise-fp8 MMA + fp32 promotion + store for one BLOCK_M x BLOCK_N
+    tile, reading a caller-allocated `lds` (make_fp8_shared_storage). Mirrors
+    gemm_bf16_nt_tile's role (shared LDS, per-tile bases) but for the fp8 scale path."""
     assert BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
     K_ITERS = (K + BLOCK_K - 1) // BLOCK_K
     K_TAIL = K % BLOCK_K
@@ -80,33 +120,122 @@ def _compile_dense_blockwise(K: int, BLOCK_M: int = 256, BLOCK_N: int = 256, GRO
     N_LDS_STEPS_A = LDS_BLOCK_M // 64
     N_LDS_STEPS_B = LDS_BLOCK_N // 64
     N_LDS_ROUNDS = max(N_LDS_STEPS_A, N_LDS_STEPS_B)
-    a_lds_size = LDS_BLOCK_M * BLOCK_K
-    b_lds_size = LDS_BLOCK_N * BLOCK_K
+    Kb = K_ITERS
 
-    @fx.struct
-    class SharedStorage:
-        A_lds_0: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
-        A_lds_1: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
-        B_lds_0: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
-        B_lds_1: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+    F8_IR_t = fx.Float8E4M3FN.ir_type
+    a0_lds = lds.A_lds_0
+    a1_lds = lds.A_lds_1
+    b0_lds = lds.B_lds_0
+    b1_lds = lds.B_lds_1
+
+    lane_id = fx.thread_idx.x % 64
+    wave_id = fx.thread_idx.x // 64
+    wave_m = wave_id // 4
+    wave_n = wave_id % 4
+
+    a_base = arith.index_cast(T.index, a_row_base) * arith.index(K)
+    b_base = arith.index_cast(T.index, b_row_base) * arith.index(K)
+    a_nrec = (arith.index_cast(T.index, m_bound) - arith.index_cast(T.index, a_row_base)) * arith.index(K)
+    b_nrec = (arith.index_cast(T.index, b_total_rows) - arith.index_cast(T.index, b_row_base)) * arith.index(K)
+    A0_off = 0
+    A1_off = LDS_BLOCK_M * K
+    B0_off = 0
+    B1_off = LDS_BLOCK_N * K
+
+    gA = make_fp8_buffer_tensor_rebased(A, F8_IR_t, a_base, a_nrec)
+    gB = make_fp8_buffer_tensor_rebased(B_T, F8_IR_t, b_base, b_nrec)
+    a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
+    b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
+    gl_off_a = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
+    gl_off_b = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
+
+    mfma = Mfma16x16x128(N_TILES_A, N_TILES_B)
+    a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
+    b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
+    a_s2r = S2RLoader(wave_m, N_TILES_A)
+    b_s2r = S2RLoader(wave_n, N_TILES_B)
+    store_c = StoreCPerTensor(None, None, C, m_bound, n_bound, mfma.idx, N_TILES_A, N_TILES_B, fx.BFloat16)
+
+    sca = ScaleAf32(A_scale, sa_stride, Kb)
+    scb = ScaleBf32(B_scale, Nb, Kb, b_scale_groups)
+    wave_m_offset = wave_m * (N_TILES_A * 16)
+    wave_n_offset = wave_n * (N_TILES_B * 16)
+    base_row = a_row_base + wave_m_offset
+    base_col = col_base + wave_n_offset
+
+    c00 = [mfma.zero_value] * N_ACCUMS
+    c01 = [mfma.zero_value] * N_ACCUMS
+    c10 = [mfma.zero_value] * N_ACCUMS
+    c11 = [mfma.zero_value] * N_ACCUMS
+
+    for k in range_constexpr(K_ITERS):
+        rocdl.s_barrier()  # protect LDS from previous iter's reads
+        b_g2s.load(b0_lds, B0_off + k * BLOCK_K)
+        a_g2s.load(a0_lds, A0_off + k * BLOCK_K)
+        b_g2s.load(b1_lds, B1_off + k * BLOCK_K)
+        a_g2s.load(a1_lds, A1_off + k * BLOCK_K)
+        wait_barrier(0)
+        rocdl.s_barrier()
+
+        a0 = a_s2r.load(a0_lds)
+        a1 = a_s2r.load(a1_lds)
+        b0 = b_s2r.load(b0_lds)
+        b1 = b_s2r.load(b1_lds)
+        if K_TAIL != 0 and k == K_ITERS - 1:
+            a0 = mask_a_tail(a0, lane_id, K_TAIL)
+            a1 = mask_a_tail(a1, lane_id, K_TAIL)
+
+        # quadrant 00 (rows base_row, cols base_col); reuse `p` per quadrant (reg pressure)
+        p = mfma.call(a0, b0, [mfma.zero_value] * N_ACCUMS)
+        for ti in range_constexpr(N_TILES_A):
+            sa = sca.load(base_row, ti, k)
+            for tj in range_constexpr(N_TILES_B):
+                sb = scb.load(base_col, tj, k, group_idx)
+                ix = mfma.idx(ti, tj)
+                c00[ix] = c00[ix] + p[ix] * (sa * sb)
+        # quadrant 01 (rows base_row, cols base_col + LDS_BLOCK_N)
+        p = mfma.call(a0, b1, [mfma.zero_value] * N_ACCUMS)
+        for ti in range_constexpr(N_TILES_A):
+            sa = sca.load(base_row, ti, k)
+            for tj in range_constexpr(N_TILES_B):
+                sb = scb.load(base_col + LDS_BLOCK_N, tj, k, group_idx)
+                ix = mfma.idx(ti, tj)
+                c01[ix] = c01[ix] + p[ix] * (sa * sb)
+        # quadrant 10 (rows base_row + LDS_BLOCK_M, cols base_col)
+        p = mfma.call(a1, b0, [mfma.zero_value] * N_ACCUMS)
+        for ti in range_constexpr(N_TILES_A):
+            sa = sca.load(base_row + LDS_BLOCK_M, ti, k)
+            for tj in range_constexpr(N_TILES_B):
+                sb = scb.load(base_col, tj, k, group_idx)
+                ix = mfma.idx(ti, tj)
+                c10[ix] = c10[ix] + p[ix] * (sa * sb)
+        # quadrant 11 (rows base_row + LDS_BLOCK_M, cols base_col + LDS_BLOCK_N)
+        p = mfma.call(a1, b1, [mfma.zero_value] * N_ACCUMS)
+        for ti in range_constexpr(N_TILES_A):
+            sa = sca.load(base_row + LDS_BLOCK_M, ti, k)
+            for tj in range_constexpr(N_TILES_B):
+                sb = scb.load(base_col + LDS_BLOCK_N, tj, k, group_idx)
+                ix = mfma.idx(ti, tj)
+                c11[ix] = c11[ix] + p[ix] * (sa * sb)
+
+    store_c.store(c00, base_row, base_col)
+    store_c.store(c01, base_row, base_col + LDS_BLOCK_N)
+    store_c.store(c10, base_row + LDS_BLOCK_M, base_col)
+    store_c.store(c11, base_row + LDS_BLOCK_M, base_col + LDS_BLOCK_N)
+
+
+@functools.lru_cache(maxsize=128)
+def _compile_dense_blockwise(K: int, BLOCK_M: int = 256, BLOCK_N: int = 256, GROUP_M: int = 1,
+                             waves_per_eu: int = 2, num_xcd: int = 8):
+    assert BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
+    SharedStorage = make_fp8_shared_storage(BLOCK_M, BLOCK_N)
 
     @flyc.kernel(known_block_size=[512, 1, 1])
     def kernel_blockwise_nt(A, B_T, C, A_scale, B_scale, c_m: fx.Int32, c_n: fx.Int32):
-        F8_IR_t = fx.Float8E4M3FN.ir_type
         n_blocks = ceildiv(c_n, BLOCK_N)
-        Kb = K_ITERS
         Nb = ceildiv(c_n, 128)
-
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-        a0_lds = lds.A_lds_0
-        a1_lds = lds.A_lds_1
-        b0_lds = lds.B_lds_0
-        b1_lds = lds.B_lds_1
 
-        lane_id = fx.thread_idx.x % 64
-        wave_id = fx.thread_idx.x // 64
-        wave_m = wave_id // 4
-        wave_n = wave_id % 4
         num_pid_m = ceildiv(c_m, BLOCK_M)
         pid = xcd_remap_pid(fx.block_idx.x, num_pid_m * n_blocks, num_xcd)
         num_pid_in_group = GROUP_M * n_blocks
@@ -118,95 +247,15 @@ def _compile_dense_blockwise(K: int, BLOCK_M: int = 256, BLOCK_N: int = 256, GRO
         block_m = first_pid_m + (pid_in_group % group_size_m)
         block_n = pid_in_group // group_size_m
 
-        a_base = arith.index_cast(T.index, block_m * BLOCK_M) * arith.index(K)
-        b_base = arith.index_cast(T.index, block_n * BLOCK_N) * arith.index(K)
-        a_nrec = (arith.index_cast(T.index, c_m) - arith.index_cast(T.index, block_m * BLOCK_M)) * arith.index(K)
-        b_nrec = (arith.index_cast(T.index, c_n) - arith.index_cast(T.index, block_n * BLOCK_N)) * arith.index(K)
-        A0_off = 0
-        A1_off = LDS_BLOCK_M * K
-        B0_off = 0
-        B1_off = LDS_BLOCK_N * K
-
-        gA = make_fp8_buffer_tensor_rebased(A, F8_IR_t, a_base, a_nrec)
-        gB = make_fp8_buffer_tensor_rebased(B_T, F8_IR_t, b_base, b_nrec)
-        a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
-        b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
-        gl_off_a = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
-        gl_off_b = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
-
-        mfma = Mfma16x16x128(N_TILES_A, N_TILES_B)
-        a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
-        b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
-        a_s2r = S2RLoader(wave_m, N_TILES_A)
-        b_s2r = S2RLoader(wave_n, N_TILES_B)
-        store_c = StoreCPerTensor(None, None, C, c_m, c_n, mfma.idx, N_TILES_A, N_TILES_B, fx.BFloat16)
-
-        sca = ScaleAf32(A_scale, c_m, Kb)
-        scb = ScaleBf32(B_scale, Nb, Kb)
-        wave_m_offset = wave_m * (N_TILES_A * 16)
-        wave_n_offset = wave_n * (N_TILES_B * 16)
-        base_row = block_m * BLOCK_M + wave_m_offset
-        base_col = block_n * BLOCK_N + wave_n_offset
-
-        c00 = [mfma.zero_value] * N_ACCUMS
-        c01 = [mfma.zero_value] * N_ACCUMS
-        c10 = [mfma.zero_value] * N_ACCUMS
-        c11 = [mfma.zero_value] * N_ACCUMS
-
-        for k in range_constexpr(K_ITERS):
-            rocdl.s_barrier()  # protect LDS from previous iter's reads
-            b_g2s.load(b0_lds, B0_off + k * BLOCK_K)
-            a_g2s.load(a0_lds, A0_off + k * BLOCK_K)
-            b_g2s.load(b1_lds, B1_off + k * BLOCK_K)
-            a_g2s.load(a1_lds, A1_off + k * BLOCK_K)
-            wait_barrier(0)
-            rocdl.s_barrier()
-
-            a0 = a_s2r.load(a0_lds)
-            a1 = a_s2r.load(a1_lds)
-            b0 = b_s2r.load(b0_lds)
-            b1 = b_s2r.load(b1_lds)
-            if K_TAIL != 0 and k == K_ITERS - 1:
-                a0 = mask_a_tail(a0, lane_id, K_TAIL)
-                a1 = mask_a_tail(a1, lane_id, K_TAIL)
-
-            # quadrant 00 (rows base_row, cols base_col); reuse `p` per quadrant (reg pressure)
-            p = mfma.call(a0, b0, [mfma.zero_value] * N_ACCUMS)
-            for ti in range_constexpr(N_TILES_A):
-                sa = sca.load(base_row, ti, k)
-                for tj in range_constexpr(N_TILES_B):
-                    sb = scb.load(base_col, tj, k)
-                    ix = mfma.idx(ti, tj)
-                    c00[ix] = c00[ix] + p[ix] * (sa * sb)
-            # quadrant 01 (rows base_row, cols base_col + LDS_BLOCK_N)
-            p = mfma.call(a0, b1, [mfma.zero_value] * N_ACCUMS)
-            for ti in range_constexpr(N_TILES_A):
-                sa = sca.load(base_row, ti, k)
-                for tj in range_constexpr(N_TILES_B):
-                    sb = scb.load(base_col + LDS_BLOCK_N, tj, k)
-                    ix = mfma.idx(ti, tj)
-                    c01[ix] = c01[ix] + p[ix] * (sa * sb)
-            # quadrant 10 (rows base_row + LDS_BLOCK_M, cols base_col)
-            p = mfma.call(a1, b0, [mfma.zero_value] * N_ACCUMS)
-            for ti in range_constexpr(N_TILES_A):
-                sa = sca.load(base_row + LDS_BLOCK_M, ti, k)
-                for tj in range_constexpr(N_TILES_B):
-                    sb = scb.load(base_col, tj, k)
-                    ix = mfma.idx(ti, tj)
-                    c10[ix] = c10[ix] + p[ix] * (sa * sb)
-            # quadrant 11 (rows base_row + LDS_BLOCK_M, cols base_col + LDS_BLOCK_N)
-            p = mfma.call(a1, b1, [mfma.zero_value] * N_ACCUMS)
-            for ti in range_constexpr(N_TILES_A):
-                sa = sca.load(base_row + LDS_BLOCK_M, ti, k)
-                for tj in range_constexpr(N_TILES_B):
-                    sb = scb.load(base_col + LDS_BLOCK_N, tj, k)
-                    ix = mfma.idx(ti, tj)
-                    c11[ix] = c11[ix] + p[ix] * (sa * sb)
-
-        store_c.store(c00, base_row, base_col)
-        store_c.store(c01, base_row, base_col + LDS_BLOCK_N)
-        store_c.store(c10, base_row + LDS_BLOCK_M, base_col)
-        store_c.store(c11, base_row + LDS_BLOCK_M, base_col + LDS_BLOCK_N)
+        gemm_fp8_blockwise_tile(
+            A, B_T, C, A_scale, B_scale, lds,
+            a_row_base=block_m * BLOCK_M,
+            b_row_base=block_n * BLOCK_N,
+            col_base=block_n * BLOCK_N,
+            m_bound=c_m, n_bound=c_n, group_idx=fx.Int32(0),
+            K=K, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+            sa_stride=c_m, Nb=Nb, b_total_rows=c_n,
+        )
 
     @flyc.jit
     def launch(A, B_T, C, A_scale, B_scale, c_m: fx.Int32, c_n: fx.Int32, stream: fx.Stream):
@@ -225,34 +274,13 @@ def _compile_dense_blockwise(K: int, BLOCK_M: int = 256, BLOCK_N: int = 256, GRO
 @functools.lru_cache(maxsize=128)
 def _compile_grouped_blockwise(G: int, K: int, N: int, BLOCK_M: int = 256, BLOCK_N: int = 256,
                                waves_per_eu: int = 2):
-    BLOCK_K = 128
     assert N % BLOCK_N == 0
-    K_ITERS = (K + BLOCK_K - 1) // BLOCK_K
-    K_TAIL = K % BLOCK_K
-    N_TILES_A = BLOCK_M // 64
-    N_TILES_B = BLOCK_N // 128
-    N_ACCUMS = N_TILES_A * N_TILES_B
-    LDS_BLOCK_M = BLOCK_M // 2
-    LDS_BLOCK_N = BLOCK_N // 2
-    N_LDS_STEPS_A = LDS_BLOCK_M // 64
-    N_LDS_STEPS_B = LDS_BLOCK_N // 64
-    N_LDS_ROUNDS = max(N_LDS_STEPS_A, N_LDS_STEPS_B)
-    a_lds_size = LDS_BLOCK_M * BLOCK_K
-    b_lds_size = LDS_BLOCK_N * BLOCK_K
     n_blocks = N // BLOCK_N
-    Kb = K_ITERS
     Nb = (N + 127) // 128
-
-    @fx.struct
-    class SharedStorage:
-        A_lds_0: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
-        A_lds_1: fx.Array[fx.Float8E4M3FN, a_lds_size, 16]
-        B_lds_0: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
-        B_lds_1: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
+    SharedStorage = make_fp8_shared_storage(BLOCK_M, BLOCK_N)
 
     @flyc.kernel(known_block_size=[512, 1, 1])
     def kernel_grouped_blockwise(A, B, C, A_scale, B_scale, GO, total_M: fx.Int32, c_n: fx.Int32):
-        F8_IR_t = fx.Float8E4M3FN.ir_type
         t = fx.block_idx.x
         go_rsrc = _create_buf(GO, max_size=True)
 
@@ -278,101 +306,18 @@ def _compile_grouped_blockwise(G: int, K: int, N: int, BLOCK_M: int = 256, BLOCK
         m_row = m_start + local_block_m * BLOCK_M
 
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-        a0_lds = lds.A_lds_0
-        a1_lds = lds.A_lds_1
-        b0_lds = lds.B_lds_0
-        b1_lds = lds.B_lds_1
-        lane_id = fx.thread_idx.x % 64
-        wave_id = fx.thread_idx.x // 64
-        wave_m = wave_id // 4
-        wave_n = wave_id % 4
+        b_row_base = group_idx * fx.Int32(N) + block_n * BLOCK_N
 
-        # A [total_M, K]: rows m_row..; B [G, N, K]: expert group_idx, N-block block_n.
-        a_base = arith.index_cast(T.index, m_row) * arith.index(K)
-        b_row = arith.index_cast(T.index, group_idx) * arith.index(N) + arith.index_cast(T.index, block_n * BLOCK_N)
-        b_base = b_row * arith.index(K)
-        a_nrec = (arith.index_cast(T.index, total_M) - arith.index_cast(T.index, m_row)) * arith.index(K)
-        b_nrec = (arith.index(G * N) - b_row) * arith.index(K)
-        A0_off = 0
-        A1_off = LDS_BLOCK_M * K
-        B0_off = 0
-        B1_off = LDS_BLOCK_N * K
-
-        gA = make_fp8_buffer_tensor_rebased(A, F8_IR_t, a_base, a_nrec)
-        gB = make_fp8_buffer_tensor_rebased(B, F8_IR_t, b_base, b_nrec)
-        a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
-        b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
-        gl_off_a = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
-        gl_off_b = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
-
-        mfma = Mfma16x16x128(N_TILES_A, N_TILES_B)
-        a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
-        b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
-        a_s2r = S2RLoader(wave_m, N_TILES_A)
-        b_s2r = S2RLoader(wave_n, N_TILES_B)
-        store_c = StoreCPerTensor(None, None, C, m_end, c_n, mfma.idx, N_TILES_A, N_TILES_B, fx.BFloat16)
-
-        sca = ScaleAf32(A_scale, total_M, Kb)
-        scb = ScaleBf32(B_scale, Nb, Kb, G)
-        wave_m_offset = wave_m * (N_TILES_A * 16)
-        wave_n_offset = wave_n * (N_TILES_B * 16)
-        base_row = m_row + wave_m_offset
-        base_col = block_n * BLOCK_N + wave_n_offset
-
-        c00 = [mfma.zero_value] * N_ACCUMS
-        c01 = [mfma.zero_value] * N_ACCUMS
-        c10 = [mfma.zero_value] * N_ACCUMS
-        c11 = [mfma.zero_value] * N_ACCUMS
-
-        for k in range_constexpr(K_ITERS):
-            rocdl.s_barrier()
-            b_g2s.load(b0_lds, B0_off + k * BLOCK_K)
-            a_g2s.load(a0_lds, A0_off + k * BLOCK_K)
-            b_g2s.load(b1_lds, B1_off + k * BLOCK_K)
-            a_g2s.load(a1_lds, A1_off + k * BLOCK_K)
-            wait_barrier(0)
-            rocdl.s_barrier()
-            a0 = a_s2r.load(a0_lds)
-            a1 = a_s2r.load(a1_lds)
-            b0 = b_s2r.load(b0_lds)
-            b1 = b_s2r.load(b1_lds)
-            if K_TAIL != 0 and k == K_ITERS - 1:
-                a0 = mask_a_tail(a0, lane_id, K_TAIL)
-                a1 = mask_a_tail(a1, lane_id, K_TAIL)
-
-            p = mfma.call(a0, b0, [mfma.zero_value] * N_ACCUMS)
-            for ti in range_constexpr(N_TILES_A):
-                sa = sca.load(base_row, ti, k)
-                for tj in range_constexpr(N_TILES_B):
-                    sb = scb.load(base_col, tj, k, group_idx)
-                    ix = mfma.idx(ti, tj)
-                    c00[ix] = c00[ix] + p[ix] * (sa * sb)
-            p = mfma.call(a0, b1, [mfma.zero_value] * N_ACCUMS)
-            for ti in range_constexpr(N_TILES_A):
-                sa = sca.load(base_row, ti, k)
-                for tj in range_constexpr(N_TILES_B):
-                    sb = scb.load(base_col + LDS_BLOCK_N, tj, k, group_idx)
-                    ix = mfma.idx(ti, tj)
-                    c01[ix] = c01[ix] + p[ix] * (sa * sb)
-            p = mfma.call(a1, b0, [mfma.zero_value] * N_ACCUMS)
-            for ti in range_constexpr(N_TILES_A):
-                sa = sca.load(base_row + LDS_BLOCK_M, ti, k)
-                for tj in range_constexpr(N_TILES_B):
-                    sb = scb.load(base_col, tj, k, group_idx)
-                    ix = mfma.idx(ti, tj)
-                    c10[ix] = c10[ix] + p[ix] * (sa * sb)
-            p = mfma.call(a1, b1, [mfma.zero_value] * N_ACCUMS)
-            for ti in range_constexpr(N_TILES_A):
-                sa = sca.load(base_row + LDS_BLOCK_M, ti, k)
-                for tj in range_constexpr(N_TILES_B):
-                    sb = scb.load(base_col + LDS_BLOCK_N, tj, k, group_idx)
-                    ix = mfma.idx(ti, tj)
-                    c11[ix] = c11[ix] + p[ix] * (sa * sb)
-
-        store_c.store(c00, base_row, base_col)
-        store_c.store(c01, base_row, base_col + LDS_BLOCK_N)
-        store_c.store(c10, base_row + LDS_BLOCK_M, base_col)
-        store_c.store(c11, base_row + LDS_BLOCK_M, base_col + LDS_BLOCK_N)
+        gemm_fp8_blockwise_tile(
+            A, B, C, A_scale, B_scale, lds,
+            a_row_base=m_row,
+            b_row_base=b_row_base,
+            col_base=block_n * BLOCK_N,
+            m_bound=m_end, n_bound=c_n, group_idx=group_idx,
+            K=K, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+            sa_stride=total_M, Nb=Nb, b_total_rows=fx.Int32(G * N),
+            b_scale_groups=G,
+        )
 
     @flyc.jit
     def launch(A, B, C, A_scale, B_scale, GO, total_M: fx.Int32, c_n: fx.Int32,
