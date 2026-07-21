@@ -1,4 +1,8 @@
-import warnings
+# MEGA_VENDOR_SAFE: heavy imports made optional so FlyDSL mega works without building _C
+try:
+    import warnings
+except Exception:
+    pass
 
 try:
     from .async_tp import (
@@ -9,14 +13,47 @@ try:
 except ImportError as e:
     warnings.warn(f"Primus-Turbo can't support Async-TP - {e}")
 
-from .activation import *
-from .attention import *
-from .gemm import *
-from .gemm_fp4 import *
-from .gemm_fp8 import *
-from .grouped_gemm import *
-from .grouped_gemm_fp4 import *
-from .grouped_gemm_fp8 import *
-from .moe import *
-from .normalization import *
-from .quantization import *
+try:
+    from .activation import *
+except Exception:
+    pass
+try:
+    from .attention import *
+except Exception:
+    pass
+try:
+    from .gemm import *
+except Exception:
+    pass
+try:
+    from .gemm_fp4 import *
+except Exception:
+    pass
+try:
+    from .gemm_fp8 import *
+except Exception:
+    pass
+try:
+    from .grouped_gemm import *
+except Exception:
+    pass
+try:
+    from .grouped_gemm_fp4 import *
+except Exception:
+    pass
+try:
+    from .grouped_gemm_fp8 import *
+except Exception:
+    pass
+try:
+    from .moe import *
+except Exception:
+    pass
+try:
+    from .normalization import *
+except Exception:
+    pass
+try:
+    from .quantization import *
+except Exception:
+    pass
