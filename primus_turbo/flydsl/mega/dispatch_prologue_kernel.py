@@ -45,6 +45,8 @@ def _make_dispatch_prologue(
     num_max_tokens_per_rank,
     grid_blocks=64,
     block_threads=256,
+    token_dtype=TOKEN_DTYPE,
+    has_scale=False,
 ):
     total_pairs = num_tokens * num_topk
     grid_stride = grid_blocks * block_threads
@@ -88,7 +90,8 @@ def _make_dispatch_prologue(
             num_max_tokens_per_rank,
             num_topk,
             hidden,
-            token_dtype=TOKEN_DTYPE,
+            token_dtype=token_dtype,
+            has_scale=has_scale,
         )
         expert_count_base = workspace.get_expert_count_buffer_ptr()
         pool_src_rank_base = workspace.get_pool_src_rank_ptr()
@@ -446,6 +449,7 @@ def get_dispatch_prologue_scratch(num_experts, device="cuda"):
         "experts_per_rank",
         "block_m",
         "num_max_pool_tokens",
+        "has_scale_i",
     ],
 )
 @flyc.jit
@@ -478,7 +482,8 @@ def _compiled_dispatch_prologue(
     num_max_tokens_per_rank: fx.Constexpr[int],
     num_cu: fx.Constexpr[int],
     num_threads: fx.Constexpr[int],
-    stream: fx.Stream,
+    has_scale_i: fx.Constexpr[int] = 0,
+    stream: fx.Stream = None,
 ):
     kernel = _make_dispatch_prologue(
         num_tokens,
@@ -493,6 +498,7 @@ def _compiled_dispatch_prologue(
         num_max_tokens_per_rank,
         grid_blocks=num_cu,
         block_threads=num_threads,
+        has_scale=bool(has_scale_i),
     )
     kernel(
         topk_idx_flat,
@@ -534,6 +540,7 @@ def dispatch_prologue_flydsl_kernel(
     num_max_pool_tokens,
     hidden,
     num_max_tokens_per_rank,
+    has_scale=False,
 ):
     if topk_idx.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"topk_idx must be int32 or int64, got {topk_idx.dtype}")
@@ -587,6 +594,7 @@ def dispatch_prologue_flydsl_kernel(
         num_max_pool_tokens=num_max_pool_tokens,
         hidden=hidden,
         num_max_tokens_per_rank=num_max_tokens_per_rank,
+        has_scale_i=int(bool(has_scale)),
         stream=stream,
     )
     # Handle ABI (indices consumed by fwd combine + bwd dispatch/combine):

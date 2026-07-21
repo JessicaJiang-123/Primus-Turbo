@@ -67,6 +67,32 @@ def make_fp8_buffer_tensor_rebased(arg_i8, fp8_ir_t, base_elems, num_records_byt
     return fx.Tensor(fx.make_view(iter_f8, lay))
 
 
+def make_fp8_buffer_tensor_rebased_addr(base_i64, fp8_ir_t, base_elems, num_records_bytes):
+    """make_fp8_buffer_tensor_rebased but from a RAW device i64 base address (e.g. a symmetric
+    pool ptr) instead of a torch tensor -> extract_base_index. The mega GEMM feeds A from the
+    dispatch pool, which has no backing tensor. Everything else identical (1-byte fp8, i64 base,
+    num_records HW OOB clamp)."""
+    base = arith.index_cast(T.i64, base_i64)
+    base = _readfirstlane_i32(base + arith.index_cast(T.i64, base_elems))
+    nr = arith.minui(arith.index_cast(T.index, num_records_bytes), arith.index(0xFFFFFFFF))
+    nrec = fx.Int64(_readfirstlane_i32(arith.index_cast(T.i64, nr)))
+    flags = _buffer_ops._get_buffer_flags()
+    base_ptr = fx.inttoptr(fx.PointerType.get(elem_ty=T.i8, address_space=1, alignment=16), base)
+    i8_buf_ty = fx.PointerType.get(elem_ty=T.i8, address_space=TargetAddressSpace.BufferDesc, alignment=16)
+    buf_ptr = fx.make_ptr(
+        i8_buf_ty, [base_ptr, fx.Int16(0).ir_value(), nrec.ir_value(), fx.Int32(flags).ir_value()]
+    )
+    lay = fx.make_layout(0x40000000, 1)
+    iter_i8 = fx.get_iter(fx.make_view(buf_ptr, lay))
+    f8_buf_ptr_ty = fx.PointerType.get(
+        elem_ty=fp8_ir_t,
+        address_space=TargetAddressSpace.BufferDesc,
+        alignment=fx.PointerType(iter_i8.type).alignment,
+    )
+    iter_f8 = fx.recast_iter(f8_buf_ptr_ty, iter_i8)
+    return fx.Tensor(fx.make_view(iter_f8, lay))
+
+
 def make_bf16_buffer_tensor_rebased(arg, bf16_ir_t, base_bytes, num_records_bytes):
     """make_fp8_buffer_tensor_rebased for a 2-byte (bf16/fp16) operand: SRD base
     advanced by ``base_bytes`` (i64), bounded by ``num_records_bytes`` (HW OOB clamp

@@ -122,6 +122,7 @@ class Workspace:
         num_topk: int,
         hidden: int = 0,
         token_dtype: torch.dtype = TOKEN_DTYPE,
+        has_scale: bool = False,
     ) -> None:
         self.base = base
         self.num_ranks = num_ranks
@@ -134,6 +135,11 @@ class Workspace:
         )
         self.hidden = hidden
         self.token_dtype = token_dtype
+        # fp8 mega: token_dtype stays BF16 (l2/combine token buffers are bf16 for the bf16 combine),
+        # dispatch tokens are packed fp8 into the (bf16-sized) dispatch pool, and has_scale adds a
+        # per-token 1x128 fp32 dispatch-scale region after the pool. bf16 path: has_scale=False ->
+        # region 0 bytes -> byte-identical heap layout.
+        self.has_scale = has_scale
         self.num_max_pool_blocks = self.num_max_pool_tokens // BLOCK_M
         self.num_combine_slots = num_max_tokens_per_rank * num_topk
 
@@ -141,9 +147,18 @@ class Workspace:
     def get_dispatch_token_pool_ptr(self):
         return self.base + align(self.NUM_BARRIER_SIGNAL_BYTES, BLOCK_M)
 
-    def get_l2_token_buffer_ptr(self):
+    def _dispatch_scale_bytes(self):
+        if self.has_scale and self.hidden > 0:
+            return align(self.num_max_pool_tokens * (self.hidden // 128) * 4, BLOCK_M)
+        return 0
+
+    def get_dispatch_scale_ptr(self):
+        # fp8 per-token A_scale pool [num_max_pool_tokens, hidden//128] fp32 (natural layout).
         pool_bytes = align(self.num_max_pool_tokens * self.hidden * self.token_dtype.itemsize, BLOCK_M)
         return self.get_dispatch_token_pool_ptr() + pool_bytes
+
+    def get_l2_token_buffer_ptr(self):
+        return self.get_dispatch_scale_ptr() + self._dispatch_scale_bytes()
 
     def get_combine_token_buffer_ptr(self):
         pool_bytes = align(self.num_max_pool_tokens * self.hidden * self.token_dtype.itemsize, BLOCK_M)
@@ -198,6 +213,7 @@ def get_symm_buffer_size_for_mega_moe(
     num_topk: int,
     hidden: int,
     token_dtype: torch.dtype = TOKEN_DTYPE,
+    has_scale: bool = False,
 ) -> Tuple[int, Callable[["torch.Tensor"], Tuple[torch.Tensor, ...]]]:
     """Return ``(num_bytes, slice_input_buffers)``: the one owner of heap sizing + host slicing (offsets from Workspace)."""
 
@@ -210,6 +226,7 @@ def get_symm_buffer_size_for_mega_moe(
         num_topk,
         hidden,
         token_dtype,
+        has_scale,
     ).get_end_ptr()
 
     def slice_input_buffers(buffer: "torch.Tensor") -> Tuple[torch.Tensor, ...]:
@@ -224,6 +241,7 @@ def get_symm_buffer_size_for_mega_moe(
             num_topk,
             hidden,
             token_dtype,
+            has_scale,
         )
         dev = buffer.device.index
         npt = workspace.num_max_pool_tokens
@@ -252,6 +270,10 @@ def get_symm_buffer_size_for_mega_moe(
             _tensor_from_device_ptr(
                 int(workspace.get_reduce_flag_ptr()), (2 * workspace.num_combine_slots,), torch.int64, dev
             ),
+            # fp8 per-token A_scale pool (empty/degenerate view for bf16 where hidden%128 may not matter)
+            _tensor_from_device_ptr(
+                int(workspace.get_dispatch_scale_ptr()), (npt, max(hidden // 128, 1)), torch.float32, dev
+            ),
         )
 
     return num_bytes, slice_input_buffers
@@ -270,6 +292,7 @@ class SymmBuffer:
         hidden: int,
         intermediate_hidden: int,
         token_dtype: torch.dtype = TOKEN_DTYPE,
+        has_scale: bool = False,
     ) -> None:
         self.group = group
         self.rank = group.rank()
@@ -279,6 +302,7 @@ class SymmBuffer:
         self.num_topk = int(num_topk)
         self.hidden = int(hidden)
         self.intermediate_hidden = int(intermediate_hidden)
+        self.has_scale = bool(has_scale)
         self.key = (
             self.world,
             self.num_experts,
@@ -287,6 +311,7 @@ class SymmBuffer:
             self.hidden,
             self.intermediate_hidden,
             token_dtype,
+            self.has_scale,
         )
 
         # single layout owner: allocation size + the host-slicing hook
@@ -297,6 +322,7 @@ class SymmBuffer:
             self.num_topk,
             self.hidden,
             token_dtype,
+            self.has_scale,
         )
         # derived pool dims for parity bookkeeping / callers
         workspace = Workspace(
@@ -307,6 +333,7 @@ class SymmBuffer:
             self.num_topk,
             self.hidden,
             token_dtype,
+            self.has_scale,
         )
         self.num_max_pool_tokens = workspace.num_max_pool_tokens
         self.num_combine_slots = workspace.num_combine_slots
@@ -332,6 +359,7 @@ class SymmBuffer:
             self.dispatch_flag,
             self.combine_flag,
             self.reduce_flag,
+            self.dispatch_scale,
         ) = slice_input_buffers(heap)
 
         self.num_tokens_per_rank = torch.full(
@@ -378,6 +406,7 @@ def get_symm_buffer_for_mega_moe(
     hidden: Optional[int] = None,
     intermediate_hidden: Optional[int] = None,
     token_dtype: torch.dtype = TOKEN_DTYPE,
+    has_scale: bool = False,
 ) -> SymmBuffer:
     """Cached per-(group, dims, dtype) SymmBuffer; no-arg call returns the active one."""
     global _CURRENT_SYMM_BUFFER
@@ -397,6 +426,7 @@ def get_symm_buffer_for_mega_moe(
         int(hidden),
         int(intermediate_hidden),
         token_dtype,
+        bool(has_scale),
     )
     symm = _CURRENT_SYMM_BUFFER
     if symm is None or symm.group is not group or symm.key != key:
@@ -410,6 +440,7 @@ def get_symm_buffer_for_mega_moe(
             hidden=hidden,
             intermediate_hidden=intermediate_hidden,
             token_dtype=token_dtype,
+            has_scale=has_scale,
         )
         _CURRENT_SYMM_BUFFER = symm
     return symm

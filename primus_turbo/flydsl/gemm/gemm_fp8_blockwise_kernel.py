@@ -24,6 +24,7 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     ceildiv,
     compute_global_swizzle,
     make_fp8_buffer_tensor_rebased,
+    make_fp8_buffer_tensor_rebased_addr,
     make_value_attrs,
     mask_a_tail,
     wait_barrier,
@@ -35,7 +36,11 @@ from flydsl.expr import arith
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
-from flydsl.expr.buffer_ops import buffer_load as _buffer_load, create_buffer_resource as _create_buf
+from flydsl.expr.buffer_ops import (
+    buffer_load as _buffer_load,
+    create_buffer_resource as _create_buf,
+    create_buffer_resource_from_addr as _create_buf_addr,
+)
 # isort: on
 
 BLOCK_K = 128
@@ -72,6 +77,31 @@ class ScaleBf32:
         return _buffer_load(self.rsrc, idx, vec_width=1, dtype=T.f32)
 
 
+class ScaleAf32Row:
+    """A_scale [total_M, Kb] fp32 (NATURAL per-token layout, NOT transposed). This is the
+    layout the mega dispatch a2a writes: each token's Kb scales are row-contiguous. A lane's
+    4 output rows (base_row + ti*16 + (lane//16)*4 + {0..3}) are stride-Kb apart here, so we
+    do 4 scalar loads and pack into a Vec[4] (correctness first; a transposed vec4 is faster
+    but needs a scatter-transpose in dispatch). `sa_stride` unused (kept for call symmetry)."""
+
+    def __init__(self, sa_tensor, total_rows, Kb, addr_mode=False):
+        self.Kb = Kb
+        self.lane = fx.thread_idx.x % 64
+        if addr_mode:  # sa_tensor is a raw i64 device address (mega dispatch_scale pool)
+            self.rsrc = _create_buf_addr(sa_tensor, num_records_bytes=total_rows * Kb * 4)
+        else:
+            self.rsrc = _create_buf(sa_tensor, max_size=False, num_records_bytes=total_rows * Kb * 4)
+
+    def load(self, base_row, ti, k):
+        row0 = base_row + ti * 16 + (self.lane // 16) * 4
+        base = row0 * self.Kb + k
+        v0 = _buffer_load(self.rsrc, base, vec_width=1, dtype=T.f32)
+        v1 = _buffer_load(self.rsrc, base + self.Kb, vec_width=1, dtype=T.f32)
+        v2 = _buffer_load(self.rsrc, base + 2 * self.Kb, vec_width=1, dtype=T.f32)
+        v3 = _buffer_load(self.rsrc, base + 3 * self.Kb, vec_width=1, dtype=T.f32)
+        return Vec.from_elements([v0, v1, v2, v3], fx.Float32)
+
+
 def make_fp8_shared_storage(BLOCK_M: int, BLOCK_N: int):
     """LDS layout for the fp8 blockwise tile (non-pipelined, single-buffered A/B halves).
     Geometry differs from bf16 (Mfma16x16x128 + fp8 elems), so bf16 LDS can't be reused."""
@@ -104,6 +134,9 @@ def gemm_fp8_blockwise_tile(
     Nb,             # B_scale N-block count
     b_total_rows,   # rows in B_T for buffer nrec bound (c_n dense / G*N grouped)
     b_scale_groups=1,  # G: expert count for B_scale [G,Nb,Kb] buffer bound
+    a_scale_row_major=False,  # False: A_scale [Kb, sa_stride] transposed (standalone);
+                              # True: A_scale [sa_stride, Kb] natural per-token (mega a2a)
+    a_addr_mode=False,        # True: A and A_scale are raw i64 device addrs (mega pool), not tensors
 ):
     """Non-pipelined blockwise-fp8 MMA + fp32 promotion + store for one BLOCK_M x BLOCK_N
     tile, reading a caller-allocated `lds` (make_fp8_shared_storage). Mirrors
@@ -142,7 +175,10 @@ def gemm_fp8_blockwise_tile(
     B0_off = 0
     B1_off = LDS_BLOCK_N * K
 
-    gA = make_fp8_buffer_tensor_rebased(A, F8_IR_t, a_base, a_nrec)
+    if a_addr_mode:
+        gA = make_fp8_buffer_tensor_rebased_addr(A, F8_IR_t, a_base, a_nrec)
+    else:
+        gA = make_fp8_buffer_tensor_rebased(A, F8_IR_t, a_base, a_nrec)
     gB = make_fp8_buffer_tensor_rebased(B_T, F8_IR_t, b_base, b_nrec)
     a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
     b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
@@ -156,7 +192,10 @@ def gemm_fp8_blockwise_tile(
     b_s2r = S2RLoader(wave_n, N_TILES_B)
     store_c = StoreCPerTensor(None, None, C, m_bound, n_bound, mfma.idx, N_TILES_A, N_TILES_B, fx.BFloat16)
 
-    sca = ScaleAf32(A_scale, sa_stride, Kb)
+    if a_scale_row_major:
+        sca = ScaleAf32Row(A_scale, sa_stride, Kb, addr_mode=a_addr_mode)
+    else:
+        sca = ScaleAf32(A_scale, sa_stride, Kb)
     scb = ScaleBf32(B_scale, Nb, Kb, b_scale_groups)
     wave_m_offset = wave_m * (N_TILES_A * 16)
     wave_n_offset = wave_n * (N_TILES_B * 16)
@@ -273,7 +312,7 @@ def _compile_dense_blockwise(K: int, BLOCK_M: int = 256, BLOCK_N: int = 256, GRO
 #    GO [G+1] i32 (cumulative token offsets). Grid = total_tiles (host-computed from GO).
 @functools.lru_cache(maxsize=128)
 def _compile_grouped_blockwise(G: int, K: int, N: int, BLOCK_M: int = 256, BLOCK_N: int = 256,
-                               waves_per_eu: int = 2):
+                               waves_per_eu: int = 2, a_scale_row_major: bool = False):
     assert N % BLOCK_N == 0
     n_blocks = N // BLOCK_N
     Nb = (N + 127) // 128
@@ -316,7 +355,7 @@ def _compile_grouped_blockwise(G: int, K: int, N: int, BLOCK_M: int = 256, BLOCK
             m_bound=m_end, n_bound=c_n, group_idx=group_idx,
             K=K, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
             sa_stride=total_M, Nb=Nb, b_total_rows=fx.Int32(G * N),
-            b_scale_groups=G,
+            b_scale_groups=G, a_scale_row_major=a_scale_row_major,
         )
 
     @flyc.jit
@@ -329,9 +368,12 @@ def _compile_grouped_blockwise(G: int, K: int, N: int, BLOCK_M: int = 256, BLOCK
     return launch
 
 
-def gemm_fp8_blockwise_grouped_flydsl_kernel(a_fp8, a_scale, b_fp8, b_scale, go):
-    """a_fp8[total_M,K] E4M3, a_scale[Kb,total_M] fp32, b_fp8[G,N,K] E4M3 (B_T per expert),
-    b_scale[G,Nb,Kb] fp32, go[G+1] i32 (cumulative token offsets). Returns out[total_M,N] bf16."""
+def gemm_fp8_blockwise_grouped_flydsl_kernel(a_fp8, a_scale, b_fp8, b_scale, go,
+                                             a_scale_row_major=False):
+    """a_fp8[total_M,K] E4M3, b_fp8[G,N,K] E4M3 (B_T per expert), b_scale[G,Nb,Kb] fp32,
+    go[G+1] i32 (cumulative token offsets). Returns out[total_M,N] bf16.
+    a_scale: [Kb,total_M] transposed (default) OR [total_M,Kb] natural (a_scale_row_major=True,
+    the mega dispatch a2a layout)."""
     total_M, K = a_fp8.shape
     G, N, K2 = b_fp8.shape
     assert K == K2
@@ -340,7 +382,7 @@ def gemm_fp8_blockwise_grouped_flydsl_kernel(a_fp8, a_scale, b_fp8, b_scale, go)
     m_per = (go_cpu[1:] - go_cpu[:-1]).clamp(min=0)
     total_tiles = int((((m_per + 255) // 256) * n_blocks).sum().item())
     out = torch.empty((total_M, N), dtype=torch.bfloat16, device=a_fp8.device)
-    launch = _compile_grouped_blockwise(G, K, N)
+    launch = _compile_grouped_blockwise(G, K, N, a_scale_row_major=a_scale_row_major)
     launch(_as_i8_flat(a_fp8), _as_i8_flat(b_fp8), out.contiguous(),
            a_scale.contiguous().reshape(-1), b_scale.contiguous().reshape(-1),
            go.to(torch.int32).contiguous(), total_M, N, total_tiles, torch.cuda.current_stream())

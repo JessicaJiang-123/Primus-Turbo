@@ -95,6 +95,80 @@ def dispatch_bf16_tile(
 
 
 @ASTRewriter.transform
+def dispatch_fp8_tile(
+    sym: SymBuffer,
+    workspace: Workspace,
+    thread_index: fx.Int32,
+    hidden_size: int,
+    input_res: fx.ArithValue,
+    input_scale_res: fx.ArithValue,
+    expert_send_dst_rank_res: fx.ArithValue,
+    expert_send_dst_row_res: fx.ArithValue,
+    expert_send_count_res: fx.ArithValue,
+    expert_send_offset_res: fx.ArithValue,
+    dispatched_token_idx_res: fx.ArithValue,
+    task_index: fx.ArithValue,
+    signal: bool = False,
+    disp_parity: Optional[fx.Int32] = None,
+    num_ranks: int = 0,
+):
+    """fp8 dispatch push (mirror dispatch_bf16_tile): send fp8 token rows (hidden*1 bytes) via
+    copy_warp AND their per-token 1x128 fp32 scales (Kb=hidden//128) via a scalar sub-copy
+    (Kb*4 bytes < 1024 so copy_warp's granularity doesn't fit). Receiver reads both directly."""
+    hidden_bytes = hidden_size * 1
+    assert hidden_bytes % 1024 == 0, "fp8 hidden*1 must be a multiple of 1024 bytes -> hidden % 1024 == 0"
+    hidden_i32 = hidden_bytes // 4  # fp8 row stride in i32 words
+    Kb = hidden_size // 128  # per-token fp32 scale count
+    npt = int(workspace.num_max_pool_tokens)
+
+    warp_id = thread_index // fx.Int32(_WARP)
+    lane_id = thread_index % fx.Int32(_WARP)
+
+    dst_rank = buffer_load(expert_send_dst_rank_res, task_index, vec_width=1, dtype=fx.T.i32())
+    dest_row_start = buffer_load(expert_send_dst_row_res, task_index, vec_width=1, dtype=fx.T.i32())
+    source_offset = buffer_load(expert_send_offset_res, task_index, vec_width=1, dtype=fx.T.i32())
+    token_count = buffer_load(expert_send_count_res, task_index, vec_width=1, dtype=fx.T.i32())
+    # hoist workspace-derived values before any dynamic control flow (rewriter can't carry Workspace)
+    pool_address = sym.map(workspace.get_dispatch_token_pool_ptr(), dst_rank)
+    scale_address = sym.map(workspace.get_dispatch_scale_ptr(), dst_rank)
+    dispatch_flag_address = sym.map(workspace.get_dispatch_flag_ptr(), dst_rank)
+    num_max_pool_blocks = int(workspace.num_max_pool_blocks)
+    scale_peer = create_buffer_resource_from_addr(scale_address, num_records_bytes=npt * Kb * 4)
+
+    local_count = (token_count - warp_id + fx.Int32(_NUM_WARPS - 1)) // fx.Int32(_NUM_WARPS)
+
+    for i in range(local_count):
+        row_index = warp_id + i * fx.Int32(_NUM_WARPS)
+        source_row = buffer_load(
+            dispatched_token_idx_res, source_offset + row_index, vec_width=1, dtype=fx.T.i32()
+        )
+        dest_row = dest_row_start + row_index
+        # fp8 token row: dst = peer pool (base addr), src = local input (resource); offsets in i32 words
+        copy_warp(
+            pool_address,
+            input_res,
+            hidden_bytes,
+            dst_off=dest_row * fx.Int32(hidden_i32),
+            src_off=source_row * fx.Int32(hidden_i32),
+        )
+        # per-token scales: Kb fp32, lanes 0..Kb-1 each move one (mask higher lanes to avoid
+        # spilling into the next token's scales). Natural [npt, Kb] layout (ScaleAf32Row reads it).
+        if lane_id < fx.Int32(Kb):
+            sval = buffer_load(
+                input_scale_res, source_row * fx.Int32(Kb) + lane_id, vec_width=1, dtype=fx.T.f32()
+            )
+            buffer_store(sval, scale_peer, dest_row * fx.Int32(Kb) + lane_id)
+
+    if const_expr(signal):
+        fx.rocdl.s_waitcnt(0)
+        fx.gpu.barrier()
+        if thread_index == fx.Int32(0):
+            bank = fx.Int32(0) if disp_parity is None else disp_parity * fx.Int32(num_max_pool_blocks)
+            local_expert = task_index // fx.Int32(num_ranks)
+            atomic_add(dispatch_flag_address, bank + local_expert, fx.Int64(1), scope="sys")
+
+
+@ASTRewriter.transform
 def combine_bf16_tile(
     sym: SymBuffer,
     workspace: Workspace,
