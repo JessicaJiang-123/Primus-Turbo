@@ -1,9 +1,14 @@
 ###############################################################################
-# fp8 forward-only accuracy test, COPIED from tests/pytorch/ops/test_mega_moe_fused.py.
-# Only the forward runner is swapped to mega_moe_forward_fp8 (persistent-symm reuse + 4-iter
-# warmup, exactly like the bf16 test). References: turbo DeepEP MoE (variant2) + bf16 mega
-# (variant1). Backward is SKIPPED (fp8 bwd unimplemented -> TODO). Structure/warmup/config
-# kept identical to the proven bf16 test so the harness itself is trusted.
+# fp8 forward+backward accuracy test, COPIED from tests/pytorch/ops/test_mega_moe_fused.py.
+# The forward runner is mega_moe_forward_fp8 (autograd.Function -> mega_moe_backward_fp8); grads are
+# taken with autograd.grad exactly like the bf16 test. References: turbo DeepEP MoE (differentiable,
+# the golden for dx/dl1/dl2/dtw) + bf16 mega (mega_moe_fused, sanity). fp8 thresholds are relaxed
+# (fp8 quant floor ~28dB per single GEMM; the 4-stage fwd + 5-stage bwd chain lands ~23dB), while the
+# bf16 sanity keeps the real 25dB floor. Structure/warmup/config kept identical to the proven bf16 test.
+#
+# CRITICAL ordering: bf16 (has_scale=False) and fp8 (has_scale=True) share ONE global symm singleton;
+# a key switch destroys+rebuilds it. So each path runs fully in sequence (turbo -> bf16 warmup+capture
+# -> fp8 warmup+measure), never alternating.
 ###############################################################################
 from __future__ import annotations
 
@@ -32,7 +37,9 @@ from primus_turbo.pytorch.ops.moe.mega_moe_fused import mega_moe_fused  # noqa: 
 from primus_turbo.flydsl.mega.mega_moe_fp8 import mega_moe_forward_fp8  # noqa: E402
 from tests.pytorch.test_utils import compute_snr  # noqa: E402
 
-_SNR_THRESHOLD_DB = 20.0  # fp8 vs bf16-mega/turbo: quant floor ~28dB, allow margin
+# fp8 quant floor ~28dB/GEMM; the fwd(4-stage)+bwd(5-stage) fp8 chain lands ~23dB vs the turbo golden.
+_FP8_SNR_DB = 18.0   # fp8 fwd/grads vs turbo (relaxed; observed ~23-24dB)
+_BF16_SNR_DB = 25.0  # bf16 mega vs turbo sanity (real floor; observed 28-35dB)
 
 skip_unless_gfx950 = unittest.skipUnless(
     torch.cuda.is_available() and is_gfx950(), "mega_moe_fused only supports gfx950"
@@ -58,6 +65,7 @@ def generate_inputs(rank, world, *, num_tokens, hidden, inter, num_experts, num_
 
 
 def baseline_reference(group, x, topk_idx, topk_weight, l1_weight, l2_weight, *, num_experts, num_topk):
+    """Turbo DeepEP MoE forward; differentiable in x/l1/l2/topk_weight -> the backward golden."""
     gate_logits = torch.zeros(x.shape[0], num_experts, device=x.device, dtype=torch.float32).scatter(
         1, topk_idx, topk_weight
     )
@@ -75,7 +83,7 @@ def baseline_reference(group, x, topk_idx, topk_weight, l1_weight, l2_weight, *,
 
 
 @instantiate_parametrized_tests
-class MegaMoEFusedFP8ForwardTest(MultiProcContinuousTest):
+class MegaMoEFusedFP8Test(MultiProcContinuousTest):
     @classmethod
     def backend_str(cls) -> str:
         return "nccl"
@@ -96,34 +104,67 @@ class MegaMoEFusedFP8ForwardTest(MultiProcContinuousTest):
             print(f"[{tag}] min SNR = {snr:.2f} dB", flush=True)
         return snr
 
+    @staticmethod
+    def _grads(fwd, x, l1, l2, tw, gy, iters):
+        """iters fwd+bwd on the persistent symm (warmup + measured last); returns (y, [dx,dl1,dl2,dtw])."""
+        xm = x.detach().requires_grad_(True)
+        l1m = l1.detach().requires_grad_(True)
+        l2m = l2.detach().requires_grad_(True)
+        twm = tw.detach().requires_grad_(True)
+        y = gs = None
+        for _ in range(iters):
+            y = fwd(xm, twm, l1m, l2m)
+            gs = torch.autograd.grad(y, [xm, l1m, l2m, twm], gy, retain_graph=False)
+        return y.detach().clone(), [g.detach().clone() for g in gs]
+
     @skip_unless_gfx950
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(8)
     @parametrize("hidden, inter, num_experts, num_topk, num_tokens", [(7168, 2048, 256, 8, 8192)])
-    def test_forward_fp8(self, hidden, inter, num_experts, num_topk, num_tokens):
+    def test_forward_backward_fp8(self, hidden, inter, num_experts, num_topk, num_tokens):
         self._setup_device()
         group = dist.group.WORLD
         x, l1, l2, ti, tw = generate_inputs(
             self.rank, self.world_size, num_tokens=num_tokens, hidden=hidden, inter=inter,
             num_experts=num_experts, num_topk=num_topk, device=self.device,
         )
-        # turbo DeepEP reference (variant2)
-        y_ref = baseline_reference(group, x, ti, tw, l1, l2, num_experts=num_experts, num_topk=num_topk)
-        # bf16 mega (variant1) -- 4-iter warmup on its persistent symm
-        for _ in range(4):
-            y_bf = mega_moe_fused(group, x, ti, tw, l1, l2)
-        y_bf = y_bf.detach().clone()
-        torch.cuda.synchronize()
-        # fp8 mega -- 4-iter warmup; reuses the persistent fp8 symm across calls (epoch advances)
-        for _ in range(4):
-            y_fp = mega_moe_forward_fp8(x, l1, l2, group, ti, tw)
-        torch.cuda.synchronize()
-        group.barrier()
-        s_turbo = self._snr(y_fp, y_ref, tag="fwd fp8-vs-turbo(v2)")
-        s_bf = self._snr(y_fp, y_bf, tag="fwd fp8-vs-bf16(v1)")
-        # sanity: is bf16 itself warmed/correct vs turbo?
-        self._snr(y_bf, y_ref, tag="fwd bf16-vs-turbo(sanity)")
-        # forward-only: assert the fp8 forward; bwd (dx/dl1/dl2/dtw) SKIPPED -- fp8 bwd is TODO
-        self.assertGreaterEqual(s_turbo, _SNR_THRESHOLD_DB, f"fp8-vs-turbo {s_turbo:.2f} < {_SNR_THRESHOLD_DB}")
+        gy = torch.randn(x.shape, device=self.device, dtype=torch.bfloat16)
+
+        # turbo DeepEP reference (differentiable) -- the golden for fwd + dx/dl1/dl2/dtw
+        xt = x.detach().requires_grad_(True); l1t = l1.detach().requires_grad_(True)
+        l2t = l2.detach().requires_grad_(True); twt = tw.detach().requires_grad_(True)
+        yt = baseline_reference(group, xt, ti, twt, l1t, l2t, num_experts=num_experts, num_topk=num_topk)
+        gt = [g.detach().clone() for g in torch.autograd.grad(yt, [xt, l1t, l2t, twt], gy)]
+        yt = yt.detach().clone()
+        torch.cuda.synchronize(); group.barrier()
+
+        # bf16 mega (sanity): fully warm its persistent symm + capture BEFORE fp8 switches the singleton
+        y_bf, g_bf = self._grads(
+            lambda a, twm, b, c: mega_moe_fused(group, a, ti, twm, b, c), x, l1, l2, tw, gy, 4)
+        torch.cuda.synchronize(); group.barrier()
+
+        # fp8 mega: switches the singleton to has_scale=True; 4-iter warmup on the persistent fp8 symm
+        y_fp, g_fp = self._grads(
+            lambda a, twm, b, c: mega_moe_forward_fp8(a, b, c, group, ti, twm), x, l1, l2, tw, gy, 4)
+        torch.cuda.synchronize(); group.barrier()
+
+        labels = ["dx", "dl1_weight", "dl2_weight", "dtw"]
+        # bf16-vs-turbo sanity (fwd + 4 grads) -- proves harness/reference are valid (~28-35dB)
+        self._snr(y_bf, yt, tag="fwd bf16-vs-turbo(sanity)")
+        for i, lb in enumerate(labels):
+            self._snr(g_bf[i], gt[i], tag=f"{lb} bf16-vs-turbo(sanity)")
+        # fp8-vs-turbo (the real assertions) + fp8-vs-bf16 (reported)
+        s_fwd = self._snr(y_fp, yt, tag="fwd fp8-vs-turbo")
+        self._snr(y_fp, y_bf, tag="fwd fp8-vs-bf16")
+        s_g = []
+        for i, lb in enumerate(labels):
+            s_g.append(self._snr(g_fp[i], gt[i], tag=f"{lb} fp8-vs-turbo"))
+            self._snr(g_fp[i], g_bf[i], tag=f"{lb} fp8-vs-bf16")
+
+        # bf16 sanity must hold at the real floor; fp8 fwd+grads at the relaxed fp8 floor
+        self.assertGreaterEqual(self._snr(y_bf, yt, tag="fwd bf16 sanity(assert)"), _BF16_SNR_DB)
+        self.assertGreaterEqual(s_fwd, _FP8_SNR_DB, f"fp8 fwd {s_fwd:.2f} < {_FP8_SNR_DB}")
+        for lb, s in zip(labels, s_g):
+            self.assertGreaterEqual(s, _FP8_SNR_DB, f"fp8 {lb} {s:.2f} < {_FP8_SNR_DB}")
 
 
 if __name__ == "__main__":

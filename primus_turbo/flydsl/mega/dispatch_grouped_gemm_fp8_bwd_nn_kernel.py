@@ -370,7 +370,7 @@ def dispatch_grouped_gemm_fp8_bwd_nn_flydsl_kernel(
     hidden = dy.shape[1]
     assert Kw == hidden, f"w2 K={Kw} != dy H={hidden}"
     npt = int(symm.num_max_pool_tokens)
-    out = torch.empty((npt, N), dtype=torch.bfloat16, device=dy.device)
+    out = torch.zeros((npt, N), dtype=torch.bfloat16, device=dy.device)  # zeros: GEMM may leave unwritten pool rows (empty/partial-expert capacity gaps); backward col_requant/tn read them, so must be finite 0
 
     dy_i32 = dy.contiguous().view(torch.int32).view(-1)
     weight_flat = w2_fp8.reshape(G * Kw, N).contiguous().view(torch.int8).view(-1)

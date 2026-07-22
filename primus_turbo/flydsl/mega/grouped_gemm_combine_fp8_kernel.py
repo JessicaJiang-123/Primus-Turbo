@@ -321,10 +321,15 @@ def grouped_gemm_combine_fp8_flydsl_kernel(
     dummy = num_tile_blocks
     weight_scale_flat = w2_scale.contiguous().view(-1)
     num_tokens = int(symm.num_tokens)
-    output = torch.empty(num_tokens, out_features, dtype=torch.bfloat16, device=act_fp8.device)
-    d_topk_w = torch.empty(num_combine_slots, dtype=torch.float32, device=act_fp8.device) if with_gate else None
+    # zeros (not empty): the reduce writes only routed tokens/slots; unrouted rows (dropped tokens)
+    # must be finite 0, else torch.empty garbage (inf/nan) poisons dx / d_topk_w and any SNR over them.
+    output = torch.zeros(num_tokens, out_features, dtype=torch.bfloat16, device=act_fp8.device)
+    d_topk_w = torch.zeros(num_combine_slots, dtype=torch.float32, device=act_fp8.device) if with_gate else None
     _compiled_grouped_gemm_combine_fp8(
-        act_fp8.contiguous().view(torch.int8).view(-1), act_scale.contiguous().view(-1),
+        # keep act 2D (not flat): at real config npt*2I (nn dgrad) exceeds 2^31 and flydsl packs a
+        # flat tensor's numel as int32 (struct.error). 2D packs per-dim; byte-offset addressing in
+        # the tile is unchanged. nt/forward path (npt*I) is byte-identical either way.
+        act_fp8.contiguous().view(torch.int8), act_scale.contiguous().view(-1),
         weight_flat, weight_scale_flat, tile_to_expert, num_tile_blocks,
         recv_dst_rank, recv_start_row, recv_count, pool_src_slot, output.view(-1),
         topk_indices.contiguous().view(-1), symm.num_tokens_per_rank,

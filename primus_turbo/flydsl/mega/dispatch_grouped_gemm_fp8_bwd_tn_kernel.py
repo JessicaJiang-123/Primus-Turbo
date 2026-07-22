@@ -368,9 +368,12 @@ def dispatch_grouped_gemm_fp8_bwd_tn_flydsl_kernel(
         x_i32,
         esdr, esdrow, escount, esoff, dti_h,
         sym_buffer,
-        a_fp8_scratch.view(torch.int8).view(-1),
+        # keep [npt,*] 2D (not flat): at real config npt*H / npt*N exceed 2^31, and flydsl packs a
+        # flat tensor's numel as int32 (struct.error). 2D packs per-dim (each < 2^31); byte layout
+        # identical + kernel uses byte-offset addressing, so this is transparent.
+        a_fp8_scratch.view(torch.int8),
         a_scale_scratch.view(-1),
-        grad_l1_fp8.contiguous().view(torch.int8).view(-1),
+        grad_l1_fp8.contiguous().view(torch.int8),
         grad_l1_scale.contiguous().view(-1),
         out,
         group_offs.to(torch.int32).contiguous(),

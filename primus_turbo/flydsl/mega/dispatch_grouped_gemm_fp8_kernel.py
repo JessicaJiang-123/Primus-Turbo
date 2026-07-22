@@ -331,7 +331,7 @@ def dispatch_grouped_gemm_fp8_flydsl_kernel(
     G, N, Kw = w1_fp8.shape
     assert Kw == hidden
     npt = int(symm.num_max_pool_tokens)
-    out = torch.empty((npt, N), dtype=torch.bfloat16, device=x_fp8.device)
+    out = torch.zeros((npt, N), dtype=torch.bfloat16, device=x_fp8.device)  # zeros: GEMM may leave unwritten pool rows (empty/partial-expert capacity gaps); backward col_requant/tn read them, so must be finite 0
 
     x_i32 = x_fp8.contiguous().view(torch.int32).view(-1)       # hidden bytes -> hidden//4 i32/row
     x_scale_flat = x_scale.contiguous().view(-1)

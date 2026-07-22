@@ -247,11 +247,14 @@ def swiglu_backward_fp8_flydsl_kernel(dact, x, num_tile_blocks, scale, return_ga
     assert dact.size(1) == I
     x = x.contiguous()
     dact = dact.contiguous()
-    dx = torch.empty((M, two_I), dtype=torch.float8_e4m3fn, device=x.device)
-    dx_scale = torch.empty((M, two_I // 128), dtype=torch.float32, device=x.device)
-    grad_gate = torch.empty((M,), dtype=torch.float32, device=x.device) if return_gate else x
-    act_w = torch.empty((M, I), dtype=torch.bfloat16, device=x.device) if return_act_w else x
-    grad_l1_bf16 = torch.empty((M, two_I), dtype=torch.bfloat16, device=x.device) if return_grad_l1_bf16 else x
+    # zeros (not empty): the kernel only writes real tile-block rows [0, m_real); padding rows must be
+    # finite 0. Downstream col_requant (per-128-block col amax) and the 256-padded tn wgrad
+    # (pool A_pad=0, so 0*B) would otherwise hit 0*inf=nan on uninitialized padding. Padding grads are 0.
+    dx = torch.zeros((M, two_I), dtype=torch.float8_e4m3fn, device=x.device)
+    dx_scale = torch.zeros((M, two_I // 128), dtype=torch.float32, device=x.device)
+    grad_gate = torch.zeros((M,), dtype=torch.float32, device=x.device) if return_gate else x
+    act_w = torch.zeros((M, I), dtype=torch.bfloat16, device=x.device) if return_act_w else x
+    grad_l1_bf16 = torch.zeros((M, two_I), dtype=torch.bfloat16, device=x.device) if return_grad_l1_bf16 else x
     launch, _ = _compile_swiglu_bwd_fp8(I, int(return_gate), int(return_act_w), int(return_grad_l1_bf16))
     launch(dact, x, dx.view(torch.int8), dx_scale, scale, num_tile_blocks, grad_gate, act_w,
            grad_l1_bf16, torch.cuda.current_stream())
