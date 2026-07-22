@@ -50,7 +50,7 @@ def _clamps(v):
     return fmath.clampf(v, fx.Float32(-_SAT), fx.Float32(_SAT))
 
 
-def _make_swiglu_bwd_fp8(I, BM, grid_x, block_threads, with_gate, with_act_w):
+def _make_swiglu_bwd_fp8(I, BM, grid_x, block_threads, with_gate, with_act_w, with_bf16=False):
     two_I = 2 * I
     Kb2 = two_I // 128  # grad_l1 per-token scale count
     assert I % 128 == 0, f"I={I} must be a multiple of 128 for fp8 1x128 quant"
@@ -77,6 +77,7 @@ def _make_swiglu_bwd_fp8(I, BM, grid_x, block_threads, with_gate, with_act_w):
         NUM_TILE_BLOCKS: fx.Tensor,
         GRAD_GATE: fx.Tensor,  # grad_probs [N] f32
         ACT_W: fx.Tensor,      # act_weighted [N, I] bf16
+        DACC1_BF16: fx.Tensor, # grad_l1 [N, 2I] bf16 (optional, dual carry for col_requant tn dW1)
     ):
         IRI = fx.Int32.ir_type
         f32v = fx.T.VectorType.get([_VEC], fx.T.f32())
@@ -92,6 +93,7 @@ def _make_swiglu_bwd_fp8(I, BM, grid_x, block_threads, with_gate, with_act_w):
         scale_rsrc = create_buffer_resource(SCALE, max_size=True)
         grad_gate_rsrc = create_buffer_resource(GRAD_GATE, max_size=True) if with_gate else None
         act_w_rsrc = create_buffer_resource(ACT_W, max_size=True) if with_act_w else None
+        dbf_rsrc = create_buffer_resource(DACC1_BF16, max_size=True) if with_bf16 else None
         lo = fx.arith.constant_vector(-ACTIVATION_CLAMP, f32v)
         hi = fx.arith.constant_vector(ACTIVATION_CLAMP, f32v)
         one = fx.arith.constant_vector(1.0, f32v)
@@ -157,6 +159,11 @@ def _make_swiglu_bwd_fp8(I, BM, grid_x, block_threads, with_gate, with_act_w):
                 # to the one per-block slot avoid a nested flydsl predicate.
                 buffer_store(gscale, asc_rsrc, g_scale_idx)
                 buffer_store(uscale, asc_rsrc, u_scale_idx)
+                # zero-cost dual carry: emit the same dgate/dup as bf16 (col_requant tn dW1 input,
+                # avoids an fp8 round-trip + dequant pass). dgate/dup are already the f32 8-vecs.
+                if with_bf16:
+                    buffer_store(fx.arith.trunc_f(bf16v, dgate), dbf_rsrc, row_base + col)
+                    buffer_store(fx.arith.trunc_f(bf16v, dup), dbf_rsrc, row_base + I32(I) + col)
                 if with_act_w:
                     act_w_v = fx.arith.mulf(fx.arith.mulf(s, uc), _vector.broadcast(f32v, sc))
                     buffer_store(fx.arith.trunc_f(bf16v, act_w_v), act_w_rsrc, m * I32(I) + col)
@@ -213,25 +220,27 @@ def _make_swiglu_bwd_fp8(I, BM, grid_x, block_threads, with_gate, with_act_w):
 
 
 @functools.lru_cache(maxsize=32)
-def _compile_swiglu_bwd_fp8(I, with_gate, with_act_w, BM=_POOL_BLOCK_M, grid_x=2048, block_threads=256):
+def _compile_swiglu_bwd_fp8(I, with_gate, with_act_w, with_bf16=0, BM=_POOL_BLOCK_M, grid_x=2048, block_threads=256):
     cols_per_block = _VEC * block_threads
     n_col_tiles = (I + cols_per_block - 1) // cols_per_block
-    kernel = _make_swiglu_bwd_fp8(I, BM, grid_x, block_threads, bool(with_gate), bool(with_act_w))
+    kernel = _make_swiglu_bwd_fp8(I, BM, grid_x, block_threads, bool(with_gate), bool(with_act_w), bool(with_bf16))
 
     @flyc.jit
-    def launch(DACT, ACC1, DACC1, ASCALE, SCALE, NUM_TILE_BLOCKS, GRAD_GATE, ACT_W, stream: fx.Stream):
+    def launch(DACT, ACC1, DACC1, ASCALE, SCALE, NUM_TILE_BLOCKS, GRAD_GATE, ACT_W, DACC1_BF16, stream: fx.Stream):
         grid_y = 1 if with_gate else n_col_tiles
         smem = (block_threads // _WARP) * 4 if with_gate else 0
-        kernel(DACT, ACC1, DACC1, ASCALE, SCALE, NUM_TILE_BLOCKS, GRAD_GATE, ACT_W).launch(
+        kernel(DACT, ACC1, DACC1, ASCALE, SCALE, NUM_TILE_BLOCKS, GRAD_GATE, ACT_W, DACC1_BF16).launch(
             grid=(grid_x, grid_y, 1), block=(block_threads, 1, 1), stream=stream, smem=smem)
 
     return launch, block_threads
 
 
-def swiglu_backward_fp8_flydsl_kernel(dact, x, num_tile_blocks, scale, return_gate=True, return_act_w=True):
+def swiglu_backward_fp8_flydsl_kernel(dact, x, num_tile_blocks, scale, return_gate=True, return_act_w=True,
+                                      return_grad_l1_bf16=False):
     """dact=grad_swiglu[M,I] bf16, x=l1_out[M,2I] bf16 (gate||up), scale=probs[M].
     Returns (grad_l1_fp8[M,2I] E4M3, grad_l1_scale[M,2I//128] f32, grad_probs[M] f32,
-    act_weighted[M,I] bf16). fp8 1x128 per-token carry on grad_l1."""
+    act_weighted[M,I] bf16[, grad_l1_bf16[M,2I] bf16]). fp8 1x128 per-token carry on grad_l1;
+    the optional bf16 grad_l1 (zero-cost, same dgate/dup) feeds col_requant for the tn dW1 dual-scale."""
     M, two_I = x.shape
     assert two_I % 2 == 0
     I = two_I // 2
@@ -242,12 +251,15 @@ def swiglu_backward_fp8_flydsl_kernel(dact, x, num_tile_blocks, scale, return_ga
     dx_scale = torch.empty((M, two_I // 128), dtype=torch.float32, device=x.device)
     grad_gate = torch.empty((M,), dtype=torch.float32, device=x.device) if return_gate else x
     act_w = torch.empty((M, I), dtype=torch.bfloat16, device=x.device) if return_act_w else x
-    launch, _ = _compile_swiglu_bwd_fp8(I, int(return_gate), int(return_act_w))
+    grad_l1_bf16 = torch.empty((M, two_I), dtype=torch.bfloat16, device=x.device) if return_grad_l1_bf16 else x
+    launch, _ = _compile_swiglu_bwd_fp8(I, int(return_gate), int(return_act_w), int(return_grad_l1_bf16))
     launch(dact, x, dx.view(torch.int8), dx_scale, scale, num_tile_blocks, grad_gate, act_w,
-           torch.cuda.current_stream())
+           grad_l1_bf16, torch.cuda.current_stream())
     out = [dx, dx_scale]
     if return_gate:
         out.append(grad_gate)
     if return_act_w:
         out.append(act_w)
+    if return_grad_l1_bf16:
+        out.append(grad_l1_bf16)
     return tuple(out)
