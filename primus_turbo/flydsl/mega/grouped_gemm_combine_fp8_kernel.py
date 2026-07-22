@@ -196,7 +196,7 @@ def _make_grouped_gemm_combine_fp8(
                     K=K, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
                     sa_stride=fx.Int32(num_max_pool_tokens), Nb=Nb,
                     b_total_rows=fx.Int32(num_experts * out_features), b_scale_groups=num_experts,
-                    a_scale_row_major=True,
+                    a_scale_row_major=True, c_cache_modifier=19,
                 )
                 fx.rocdl.s_waitcnt(0)
                 fx.gpu.barrier()

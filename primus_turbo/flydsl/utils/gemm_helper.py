@@ -516,7 +516,8 @@ class StoreCPerTensor:
     """
 
     def __init__(
-        self, A_scale, B_scale, C, c_rows, c_cols, c_idx_fn, n_tiles_a, n_tiles_b, out_ty, elem_fn=None
+        self, A_scale, B_scale, C, c_rows, c_cols, c_idx_fn, n_tiles_a, n_tiles_b, out_ty, elem_fn=None,
+        cache_modifier=0,
     ):
         self.c_rows = c_rows
         self.c_cols = c_cols
@@ -525,6 +526,8 @@ class StoreCPerTensor:
         self.n_tiles_a = n_tiles_a
         self.n_tiles_b = n_tiles_b
         self.out_ty = out_ty
+        self.cache_modifier = cache_modifier  # 19 (sc0+sc1) pushes the store to the MALL coherence
+        # point so a same-kernel consumer (mega GEMM2 -> combine) reads fresh; 0 = default
         # Optional f32->f32 epilogue node chain (bias/act), post-scale pre-cast.
         self.elem_fn = elem_fn
         self.scaled = A_scale is not None
@@ -557,7 +560,10 @@ class StoreCPerTensor:
                         val = self.elem_fn(val)  # bias/act epilogue node chain
                     val = val.to(self.out_ty)
                     off = ((row_local + i) * self.c_cols + col) * 2  # i32-small within band
-                    _buffer_ops.buffer_store(val, rsrc, off, mask=col_valid, offset_is_bytes=True)
+                    _buffer_ops.buffer_store(
+                        val, rsrc, off, mask=col_valid, offset_is_bytes=True,
+                        cache_modifier=self.cache_modifier,
+                    )
 
 
 class StoreCPerTensorCShuffle:

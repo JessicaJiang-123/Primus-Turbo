@@ -137,6 +137,7 @@ def gemm_fp8_blockwise_tile(
     a_scale_row_major=False,  # False: A_scale [Kb, sa_stride] transposed (standalone);
                               # True: A_scale [sa_stride, Kb] natural per-token (mega a2a)
     a_addr_mode=False,        # True: A and A_scale are raw i64 device addrs (mega pool), not tensors
+    c_cache_modifier=0,       # 19 (sc0+sc1) -> push GEMM2 store to MALL for the same-kernel combine
 ):
     """Non-pipelined blockwise-fp8 MMA + fp32 promotion + store for one BLOCK_M x BLOCK_N
     tile, reading a caller-allocated `lds` (make_fp8_shared_storage). Mirrors
@@ -190,7 +191,8 @@ def gemm_fp8_blockwise_tile(
     b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
     a_s2r = S2RLoader(wave_m, N_TILES_A)
     b_s2r = S2RLoader(wave_n, N_TILES_B)
-    store_c = StoreCPerTensor(None, None, C, m_bound, n_bound, mfma.idx, N_TILES_A, N_TILES_B, fx.BFloat16)
+    store_c = StoreCPerTensor(None, None, C, m_bound, n_bound, mfma.idx, N_TILES_A, N_TILES_B, fx.BFloat16,
+                              cache_modifier=c_cache_modifier)
 
     if a_scale_row_major:
         sca = ScaleAf32Row(A_scale, sa_stride, Kb, addr_mode=a_addr_mode)
@@ -366,6 +368,70 @@ def _compile_grouped_blockwise(G: int, K: int, N: int, BLOCK_M: int = 256, BLOCK
             grid=(total_tiles, 1, 1), block=(512, 1, 1), stream=stream)
 
     return launch
+
+
+# ── addr-mode grouped variant (test-only): A + A_scale come from raw i64 device addrs,
+#    m_bound forced to a caller value (mimics the mega tile invocation exactly).
+@functools.lru_cache(maxsize=64)
+def _compile_grouped_blockwise_addr(G: int, K: int, N: int, m_bound_val: int,
+                                    BLOCK_M: int = 256, BLOCK_N: int = 256, waves_per_eu: int = 2):
+    assert N % BLOCK_N == 0
+    n_blocks = N // BLOCK_N
+    Nb = (N + 127) // 128
+    SharedStorage = make_fp8_shared_storage(BLOCK_M, BLOCK_N)
+
+    @flyc.kernel(known_block_size=[512, 1, 1])
+    def k(A_ADDR: fx.Int64, ASC_ADDR: fx.Int64, B, C, B_scale, GO, total_M: fx.Int32, c_n: fx.Int32):
+        t = fx.block_idx.x
+        go_rsrc = _create_buf(GO, max_size=True)
+        cum = fx.Int32(0); group_idx = fx.Int32(0); tile_start = fx.Int32(0)
+        p2 = _buffer_load(go_rsrc, 0, vec_width=1, dtype=T.i32)
+        for g in range_constexpr(G):
+            nx = _buffer_load(go_rsrc, g + 1, vec_width=1, dtype=T.i32)
+            tg = ceildiv(nx - p2, BLOCK_M) * n_blocks
+            nc = cum + tg
+            inq = (t >= cum) & (t < nc)
+            group_idx = arith.select(inq, fx.Int32(g), group_idx)
+            tile_start = arith.select(inq, cum, tile_start)
+            cum = nc; p2 = nx
+        m_start = _buffer_load(go_rsrc, group_idx, vec_width=1, dtype=T.i32)
+        local = t - tile_start
+        block_n = local % n_blocks
+        m_row = m_start + (local // n_blocks) * BLOCK_M
+        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+        gemm_fp8_blockwise_tile(
+            A_ADDR, B, C, ASC_ADDR, B_scale, lds,
+            a_row_base=m_row, b_row_base=group_idx * fx.Int32(N) + block_n * BLOCK_N,
+            col_base=block_n * BLOCK_N, m_bound=fx.Int32(m_bound_val), n_bound=c_n, group_idx=group_idx,
+            K=K, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, sa_stride=fx.Int32(m_bound_val), Nb=Nb,
+            b_total_rows=fx.Int32(G * N), b_scale_groups=G, a_scale_row_major=True, a_addr_mode=True)
+
+    @flyc.jit
+    def launch(A_ADDR: fx.Int64, ASC_ADDR: fx.Int64, B, C, B_scale, GO, total_M: fx.Int32,
+               c_n: fx.Int32, total_tiles: fx.Int32, stream: fx.Stream):
+        k(A_ADDR, ASC_ADDR, B, C, B_scale, GO, total_M, c_n,
+          value_attrs=make_value_attrs(waves_per_eu, 0, "512,512")).launch(
+            grid=(total_tiles, 1, 1), block=(512, 1, 1), stream=stream)
+    return launch
+
+
+def gemm_fp8_blockwise_grouped_addr_kernel(a_fp8, a_scale, b_fp8, b_scale, go, m_bound_val):
+    """Test-only: same as grouped kernel but A + A_scale via raw i64 addr (a_addr_mode) and
+    m_bound=m_bound_val (mimics mega). a_scale is [total_M,Kb] natural (row-major)."""
+    total_M, K = a_fp8.shape
+    G, N, K2 = b_fp8.shape
+    n_blocks = (N + 255) // 256
+    go_cpu = go.cpu()
+    m_per = (go_cpu[1:] - go_cpu[:-1]).clamp(min=0)
+    total_tiles = int((((m_per + 255) // 256) * n_blocks).sum().item())
+    out = torch.empty((total_M, N), dtype=torch.bfloat16, device=a_fp8.device)
+    a_i8 = a_fp8.contiguous().view(torch.int8).reshape(-1)   # keep refs alive for data_ptr()
+    asc = a_scale.contiguous().reshape(-1)
+    launch = _compile_grouped_blockwise_addr(G, K, N, int(m_bound_val))
+    launch(a_i8.data_ptr(), asc.data_ptr(),
+           _as_i8_flat(b_fp8), out.contiguous(), b_scale.contiguous().reshape(-1),
+           go.to(torch.int32).contiguous(), total_M, N, total_tiles, torch.cuda.current_stream())
+    return out
 
 
 def gemm_fp8_blockwise_grouped_flydsl_kernel(a_fp8, a_scale, b_fp8, b_scale, go,
