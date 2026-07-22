@@ -20,9 +20,11 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     G2SLoader,
     Mfma16x16x128,
     S2RLoader,
+    S2RLoaderTr,
     StoreCPerTensor,
     ceildiv,
     compute_global_swizzle,
+    compute_global_swizzle_nn,
     make_fp8_buffer_tensor_rebased,
     make_fp8_buffer_tensor_rebased_addr,
     make_value_attrs,
@@ -75,6 +77,25 @@ class ScaleBf32:
         idx = group_idx * (self.Nb * self.Kb) + nb * self.Kb + k
         # vec_width=1 buffer_load returns a scalar f32 directly (not a 1-vector)
         return _buffer_load(self.rsrc, idx, vec_width=1, dtype=T.f32)
+
+
+class ScaleBf32Col:
+    """B_scale [Kb, N] fp32 (col-wise / contraction-major) for the tn wgrad. This mirrors the
+    Triton grouped_gemm_fp8 wgrad recipe: both operands quantized COL-WISE = 128(contraction)x1
+    (free) blocks, so the scale is per-output-column (granularity 1 along the free dim), blocked
+    by 128 along the contraction. In the mfma frag each lane owns ONE output column
+    (base_col + tj*16 + lane%16), so we return a single fp32 scalar (not a vec4 of rows like
+    ScaleBf32's per-128-block scalar or ScaleAf32's per-row vec4). group_idx kept for call
+    symmetry with ScaleBf32 (dense tn -> 0)."""
+
+    def __init__(self, sb_tensor, N, Kb, G=1):
+        self.N = N
+        self.lane = fx.thread_idx.x % 64
+        self.rsrc = _create_buf(sb_tensor, max_size=False, num_records_bytes=G * Kb * N * 4)
+
+    def load(self, base_col, tj, k, group_idx=0):
+        col = base_col + tj * 16 + (self.lane % 16)
+        return _buffer_load(self.rsrc, k * self.N + col, vec_width=1, dtype=T.f32)
 
 
 class ScaleAf32Row:
@@ -138,11 +159,21 @@ def gemm_fp8_blockwise_tile(
                               # True: A_scale [sa_stride, Kb] natural per-token (mega a2a)
     a_addr_mode=False,        # True: A and A_scale are raw i64 device addrs (mega pool), not tensors
     c_cache_modifier=0,       # 19 (sc0+sc1) -> push GEMM2 store to MALL for the same-kernel combine
+    layout="nt",              # "nt": C=A@B_T (B_T[N,K]); "nn": C=A@B (B[K,N], B transposed);
+                              # "tn": C=A^T@B (A[K,M],B[K,N], both transposed) -- wgrad
 ):
     """Non-pipelined blockwise-fp8 MMA + fp32 promotion + store for one BLOCK_M x BLOCK_N
     tile, reading a caller-allocated `lds` (make_fp8_shared_storage). Mirrors
-    gemm_bf16_nt_tile's role (shared LDS, per-tile bases) but for the fp8 scale path."""
+    gemm_bf16_nt_tile's role (shared LDS, per-tile bases) but for the fp8 scale path.
+    nn mirrors gemm_fp8_kernel.py's NN kernel: A unchanged, B[K,N] read transposed via
+    S2RLoaderTr + compute_global_swizzle_nn; the output-geometry-indexed blockwise scale
+    (sa per output row, sb per output col-block) is IDENTICAL to nt, so promotion is reused."""
+    assert layout in ("nt", "nn", "tn")
     assert BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
+    # S2RLoaderTr lazily reads thread_idx.x inside range_constexpr loops; materialize it first
+    # so the ds_read_tr8_b64 load order is correct (mirrors gemm_fp8_kernel.py NN/TN).
+    if layout in ("nn", "tn"):
+        _ = str(fx.thread_idx.x)
     K_ITERS = (K + BLOCK_K - 1) // BLOCK_K
     K_TAIL = K % BLOCK_K
     assert K_ITERS >= 1
@@ -151,7 +182,8 @@ def gemm_fp8_blockwise_tile(
     N_ACCUMS = N_TILES_A * N_TILES_B
     LDS_BLOCK_M = BLOCK_M // 2
     LDS_BLOCK_N = BLOCK_N // 2
-    N_LDS_STEPS_A = LDS_BLOCK_M // 64
+    # tn A is transpose-loaded (tr8 spans K_log [0,128)) -> needs >= 2 G2S rounds (16K slot).
+    N_LDS_STEPS_A = max(LDS_BLOCK_M // 64, 2) if layout == "tn" else LDS_BLOCK_M // 64
     N_LDS_STEPS_B = LDS_BLOCK_N // 64
     N_LDS_ROUNDS = max(N_LDS_STEPS_A, N_LDS_STEPS_B)
     Kb = K_ITERS
@@ -167,38 +199,79 @@ def gemm_fp8_blockwise_tile(
     wave_m = wave_id // 4
     wave_n = wave_id % 4
 
-    a_base = arith.index_cast(T.index, a_row_base) * arith.index(K)
-    b_base = arith.index_cast(T.index, b_row_base) * arith.index(K)
-    a_nrec = (arith.index_cast(T.index, m_bound) - arith.index_cast(T.index, a_row_base)) * arith.index(K)
-    b_nrec = (arith.index_cast(T.index, b_total_rows) - arith.index_cast(T.index, b_row_base)) * arith.index(K)
-    A0_off = 0
-    A1_off = LDS_BLOCK_M * K
-    B0_off = 0
-    B1_off = LDS_BLOCK_N * K
-
-    if a_addr_mode:
-        gA = make_fp8_buffer_tensor_rebased_addr(A, F8_IR_t, a_base, a_nrec)
-    else:
+    if layout == "tn":
+        # A is [K, M] (K-major, contraction over rows). Descriptor base = column base
+        # (a_row_base = block_m*BLOCK_M); the k*BLOCK_K*c_m row step folds into the SRD per load
+        # (i64 rebase). A read transposed (S2RLoaderTr) into the MMA A-frag layout, same path
+        # as nn's B. cm_i is the A free-dim stride (c_m output rows).
+        cm_i = arith.index_cast(T.index, m_bound)
+        a_base = arith.index_cast(T.index, a_row_base)
+        a_nrec = arith.index(K) * cm_i - a_base
+        A0_off = 0
+        A1_off = LDS_BLOCK_M  # column half offset (elements), not *K
         gA = make_fp8_buffer_tensor_rebased(A, F8_IR_t, a_base, a_nrec)
-    gB = make_fp8_buffer_tensor_rebased(B_T, F8_IR_t, b_base, b_nrec)
-    a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
-    b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
-    gl_off_a = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
-    gl_off_b = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
+        a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
+        gl_off_a = compute_global_swizzle_nn(lane_id, wave_id, m_bound, N_LDS_ROUNDS)
+        a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id,
+                          rebase=(A, F8_IR_t, a_base, a_nrec))
+        a_s2r = S2RLoaderTr(wave_m, N_TILES_A, LDS_BLOCK_M // 2)
+    else:
+        a_base = arith.index_cast(T.index, a_row_base) * arith.index(K)
+        a_nrec = (arith.index_cast(T.index, m_bound) - arith.index_cast(T.index, a_row_base)) * arith.index(K)
+        A0_off = 0
+        A1_off = LDS_BLOCK_M * K
+        if a_addr_mode:
+            gA = make_fp8_buffer_tensor_rebased_addr(A, F8_IR_t, a_base, a_nrec)
+        else:
+            gA = make_fp8_buffer_tensor_rebased(A, F8_IR_t, a_base, a_nrec)
+        a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
+        gl_off_a = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
+        a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
+        a_s2r = S2RLoader(wave_m, N_TILES_A)
+
+    if layout in ("nn", "tn"):
+        # B is [K, N] per group (K-major, contraction over rows). Descriptor base = expert
+        # offset (g*K*N) + column base; the k*BLOCK_K*c_n row step folds into the SRD per load
+        # (i64 rebase). B read transposed (S2RLoaderTr) into the same MMA frag layout as nt.
+        cn_i = arith.index_cast(T.index, n_bound)
+        b_base = (arith.index_cast(T.index, group_idx) * arith.index(K) * cn_i
+                  + arith.index_cast(T.index, col_base))
+        b_nrec = arith.index(K) * cn_i - arith.index_cast(T.index, col_base)
+        B0_off = 0
+        B1_off = LDS_BLOCK_N  # column half offset (elements), not *K
+        gB = make_fp8_buffer_tensor_rebased(B_T, F8_IR_t, b_base, b_nrec)
+        b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
+        gl_off_b = compute_global_swizzle_nn(lane_id, wave_id, n_bound, N_LDS_ROUNDS)
+        b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id,
+                          rebase=(B_T, F8_IR_t, b_base, b_nrec))
+        b_s2r = S2RLoaderTr(wave_n, N_TILES_B, 32)
+    else:
+        b_base = arith.index_cast(T.index, b_row_base) * arith.index(K)
+        b_nrec = (arith.index_cast(T.index, b_total_rows) - arith.index_cast(T.index, b_row_base)) * arith.index(K)
+        B0_off = 0
+        B1_off = LDS_BLOCK_N * K
+        gB = make_fp8_buffer_tensor_rebased(B_T, F8_IR_t, b_base, b_nrec)
+        b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
+        gl_off_b = compute_global_swizzle(lane_id, wave_id, K, N_LDS_ROUNDS, preshuffled=False)
+        b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
+        b_s2r = S2RLoader(wave_n, N_TILES_B)
 
     mfma = Mfma16x16x128(N_TILES_A, N_TILES_B)
-    a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
-    b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
-    a_s2r = S2RLoader(wave_m, N_TILES_A)
-    b_s2r = S2RLoader(wave_n, N_TILES_B)
     store_c = StoreCPerTensor(None, None, C, m_bound, n_bound, mfma.idx, N_TILES_A, N_TILES_B, fx.BFloat16,
                               cache_modifier=c_cache_modifier)
 
-    if a_scale_row_major:
-        sca = ScaleAf32Row(A_scale, sa_stride, Kb, addr_mode=a_addr_mode)
-    else:
+    if layout == "tn":
+        # wgrad col-wise scales (both contraction-major [Kb, free]): A per-output-row (vec4
+        # via ScaleAf32, sa_stride = c_m output rows), B per-output-column (ScaleBf32Col,
+        # n_bound = c_n output cols). Promotion body is identical (sca->vec4, scb->scalar).
         sca = ScaleAf32(A_scale, sa_stride, Kb)
-    scb = ScaleBf32(B_scale, Nb, Kb, b_scale_groups)
+        scb = ScaleBf32Col(B_scale, n_bound, Kb, b_scale_groups)
+    else:
+        if a_scale_row_major:
+            sca = ScaleAf32Row(A_scale, sa_stride, Kb, addr_mode=a_addr_mode)
+        else:
+            sca = ScaleAf32(A_scale, sa_stride, Kb)
+        scb = ScaleBf32(B_scale, Nb, Kb, b_scale_groups)
     wave_m_offset = wave_m * (N_TILES_A * 16)
     wave_n_offset = wave_n * (N_TILES_B * 16)
     base_row = a_row_base + wave_m_offset
@@ -211,10 +284,20 @@ def gemm_fp8_blockwise_tile(
 
     for k in range_constexpr(K_ITERS):
         rocdl.s_barrier()  # protect LDS from previous iter's reads
-        b_g2s.load(b0_lds, B0_off + k * BLOCK_K)
-        a_g2s.load(a0_lds, A0_off + k * BLOCK_K)
-        b_g2s.load(b1_lds, B1_off + k * BLOCK_K)
-        a_g2s.load(a1_lds, A1_off + k * BLOCK_K)
+        if layout in ("nn", "tn"):
+            bstep = arith.index(k * BLOCK_K) * cn_i  # K-row jump * c_n stride (i64)
+            b_g2s.load(b0_lds, B0_off + bstep)
+            b_g2s.load(b1_lds, B1_off + bstep)
+        else:
+            b_g2s.load(b0_lds, B0_off + k * BLOCK_K)
+            b_g2s.load(b1_lds, B1_off + k * BLOCK_K)
+        if layout == "tn":
+            astep = arith.index(k * BLOCK_K) * cm_i  # A[K,M] K-row jump * c_m stride (i64)
+            a_g2s.load(a0_lds, A0_off + astep)
+            a_g2s.load(a1_lds, A1_off + astep)
+        else:
+            a_g2s.load(a0_lds, A0_off + k * BLOCK_K)
+            a_g2s.load(a1_lds, A1_off + k * BLOCK_K)
         wait_barrier(0)
         rocdl.s_barrier()
 
@@ -222,7 +305,9 @@ def gemm_fp8_blockwise_tile(
         a1 = a_s2r.load(a1_lds)
         b0 = b_s2r.load(b0_lds)
         b1 = b_s2r.load(b1_lds)
-        if K_TAIL != 0 and k == K_ITERS - 1:
+        # tn needs no K-tail mask: A[K,M]/B[K,N] invalid K-rows are out of the SRD num_records
+        # bound and clamp to 0 (mirrors gemm_fp8_kernel.py TN). nt masks A's partial K-block.
+        if K_TAIL != 0 and k == K_ITERS - 1 and layout != "tn":
             a0 = mask_a_tail(a0, lane_id, K_TAIL)
             a1 = mask_a_tail(a1, lane_id, K_TAIL)
 
@@ -467,6 +552,120 @@ def gemm_fp8_blockwise_flydsl_kernel(a_fp8, a_scale, b_fp8, b_scale):
     assert K == Kb2
     out = torch.empty((M, N), dtype=torch.bfloat16, device=a_fp8.device)
     launch = _compile_dense_blockwise(K)
+    launch(_as_i8_flat(a_fp8), _as_i8_flat(b_fp8), out.contiguous(),
+           a_scale.contiguous().reshape(-1), b_scale.contiguous().reshape(-1),
+           M, N, torch.cuda.current_stream())
+    return out
+
+
+# ── Dense NN blockwise-fp8 GEMM: C[M,N] = A[M,K] @ B[K,N] (B transposed-loaded).
+@functools.lru_cache(maxsize=128)
+def _compile_dense_blockwise_nn(K: int, BLOCK_M: int = 256, BLOCK_N: int = 256, GROUP_M: int = 1,
+                                waves_per_eu: int = 2, num_xcd: int = 8):
+    assert BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
+    SharedStorage = make_fp8_shared_storage(BLOCK_M, BLOCK_N)
+
+    @flyc.kernel(known_block_size=[512, 1, 1])
+    def kernel_blockwise_nn(A, B, C, A_scale, B_scale, c_m: fx.Int32, c_n: fx.Int32):
+        n_blocks = ceildiv(c_n, BLOCK_N)
+        Nb = ceildiv(c_n, 128)
+        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+        num_pid_m = ceildiv(c_m, BLOCK_M)
+        pid = xcd_remap_pid(fx.block_idx.x, num_pid_m * n_blocks, num_xcd)
+        num_pid_in_group = GROUP_M * n_blocks
+        group_id = pid // num_pid_in_group
+        pid_in_group = pid % num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        remaining_m = num_pid_m - first_pid_m
+        group_size_m = arith.select(remaining_m < GROUP_M, remaining_m, fx.Int32(GROUP_M))
+        block_m = first_pid_m + (pid_in_group % group_size_m)
+        block_n = pid_in_group // group_size_m
+        gemm_fp8_blockwise_tile(
+            A, B, C, A_scale, B_scale, lds,
+            a_row_base=block_m * BLOCK_M,
+            b_row_base=fx.Int32(0),               # unused for nn
+            col_base=block_n * BLOCK_N,
+            m_bound=c_m, n_bound=c_n, group_idx=fx.Int32(0),
+            K=K, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+            sa_stride=c_m, Nb=Nb, b_total_rows=c_n, layout="nn",
+        )
+
+    @flyc.jit
+    def launch(A, B, C, A_scale, B_scale, c_m: fx.Int32, c_n: fx.Int32, stream: fx.Stream):
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        kernel_blockwise_nn(A, B, C, A_scale, B_scale, c_m, c_n,
+                            value_attrs=make_value_attrs(waves_per_eu, 0, "512,512")).launch(
+            grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
+
+    return launch
+
+
+def gemm_fp8_blockwise_nn_flydsl_kernel(a_fp8, a_scale, b_fp8, b_scale):
+    """a_fp8[M,K] E4M3, a_scale[Kb,M] fp32 (transposed), b_fp8[K,N] E4M3, b_scale[Nb,Kb] fp32.
+    Returns out[M,N] bf16. NN: C = a @ b (blockwise-fp8 promotion, B read transposed)."""
+    M, K = a_fp8.shape
+    K2, N = b_fp8.shape
+    assert K == K2
+    out = torch.empty((M, N), dtype=torch.bfloat16, device=a_fp8.device)
+    launch = _compile_dense_blockwise_nn(K)
+    launch(_as_i8_flat(a_fp8), _as_i8_flat(b_fp8), out.contiguous(),
+           a_scale.contiguous().reshape(-1), b_scale.contiguous().reshape(-1),
+           M, N, torch.cuda.current_stream())
+    return out
+
+
+# ── Dense TN blockwise-fp8 GEMM: C[M,N] = A[K,M]^T @ B[K,N] (both transposed-loaded). wgrad.
+#    Col-wise scales (Triton grouped_gemm_fp8 recipe): A_scale[Kb,M], B_scale[Kb,N] fp32.
+@functools.lru_cache(maxsize=128)
+def _compile_dense_blockwise_tn(K: int, BLOCK_M: int = 256, BLOCK_N: int = 256, GROUP_M: int = 1,
+                                waves_per_eu: int = 2, num_xcd: int = 8):
+    assert BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
+    SharedStorage = make_fp8_shared_storage(BLOCK_M, BLOCK_N)
+
+    @flyc.kernel(known_block_size=[512, 1, 1])
+    def kernel_blockwise_tn(A, B, C, A_scale, B_scale, c_m: fx.Int32, c_n: fx.Int32):
+        n_blocks = ceildiv(c_n, BLOCK_N)
+        Nb = ceildiv(c_n, 128)
+        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+        num_pid_m = ceildiv(c_m, BLOCK_M)
+        pid = xcd_remap_pid(fx.block_idx.x, num_pid_m * n_blocks, num_xcd)
+        num_pid_in_group = GROUP_M * n_blocks
+        group_id = pid // num_pid_in_group
+        pid_in_group = pid % num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        remaining_m = num_pid_m - first_pid_m
+        group_size_m = arith.select(remaining_m < GROUP_M, remaining_m, fx.Int32(GROUP_M))
+        block_m = first_pid_m + (pid_in_group % group_size_m)
+        block_n = pid_in_group // group_size_m
+        gemm_fp8_blockwise_tile(
+            A, B, C, A_scale, B_scale, lds,
+            a_row_base=block_m * BLOCK_M,         # A[K,M] column base = output M-row base
+            b_row_base=fx.Int32(0),               # unused for tn
+            col_base=block_n * BLOCK_N,
+            m_bound=c_m, n_bound=c_n, group_idx=fx.Int32(0),
+            K=K, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+            sa_stride=c_m, Nb=Nb, b_total_rows=c_n, layout="tn",
+        )
+
+    @flyc.jit
+    def launch(A, B, C, A_scale, B_scale, c_m: fx.Int32, c_n: fx.Int32, stream: fx.Stream):
+        grid_x = ceildiv(c_m, BLOCK_M) * ceildiv(c_n, BLOCK_N)
+        kernel_blockwise_tn(A, B, C, A_scale, B_scale, c_m, c_n,
+                            value_attrs=make_value_attrs(waves_per_eu, 0, "512,512")).launch(
+            grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
+
+    return launch
+
+
+def gemm_fp8_blockwise_tn_flydsl_kernel(a_fp8, a_scale, b_fp8, b_scale):
+    """a_fp8[K,M] E4M3, a_scale[Kb,M] fp32 (col-wise), b_fp8[K,N] E4M3, b_scale[Kb,N] fp32
+    (col-wise). Returns out[M,N] bf16. TN: C = a^T @ b (blockwise-fp8 promotion, both transposed
+    loaded). Contraction over K (rows); this is the wgrad dW = grad^T @ act."""
+    K, M = a_fp8.shape
+    K2, N = b_fp8.shape
+    assert K == K2
+    out = torch.empty((M, N), dtype=torch.bfloat16, device=a_fp8.device)
+    launch = _compile_dense_blockwise_tn(K)
     launch(_as_i8_flat(a_fp8), _as_i8_flat(b_fp8), out.contiguous(),
            a_scale.contiguous().reshape(-1), b_scale.contiguous().reshape(-1),
            M, N, torch.cuda.current_stream())
