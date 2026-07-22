@@ -54,6 +54,7 @@ def _make_grouped_gemm_combine_fp8(
     num_max_tokens_per_rank=0,
     apply_weights=False,
     with_gate=False,
+    layout="nt",
 ):
     K = hidden_size
     assert out_features % BLOCK_N == 0
@@ -196,7 +197,7 @@ def _make_grouped_gemm_combine_fp8(
                     K=K, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
                     sa_stride=fx.Int32(num_max_pool_tokens), Nb=Nb,
                     b_total_rows=fx.Int32(num_experts * out_features), b_scale_groups=num_experts,
-                    a_scale_row_major=True, c_cache_modifier=19,
+                    a_scale_row_major=True, c_cache_modifier=19, layout=layout,
                 )
                 fx.rocdl.s_waitcnt(0)
                 fx.gpu.barrier()
@@ -260,12 +261,14 @@ def _compiled_grouped_gemm_combine_fp8(
     apply_weights: fx.Constexpr[bool], with_gate: fx.Constexpr[bool],
     num_combine_cu: fx.Constexpr[int] = 32, num_reduce_cu: fx.Constexpr[int] = 256,
     gemm_only: fx.Constexpr[bool] = False, waves: fx.Constexpr[int] = 2,
+    layout_code: fx.Constexpr[int] = 0,
     stream: fx.Stream = None,
 ):
     kernel = _make_grouped_gemm_combine_fp8(
         out_features, hidden_size, num_max_pool_tokens, BLOCK_M, BLOCK_N,
         num_combine_cu, num_reduce_cu, num_combine_slots, topk, num_experts, rank,
         num_ranks, num_max_tokens_per_rank, apply_weights, with_gate,
+        ("nt", "nn", "tn")[int(layout_code)],
     )
     n_blocks = out_features // BLOCK_N
     worst_case_tiles = num_max_pool_tokens // BLOCK_M
@@ -284,18 +287,30 @@ def _compiled_grouped_gemm_combine_fp8(
 
 def grouped_gemm_combine_fp8_flydsl_kernel(
     act_fp8, act_scale, w2_fp8, w2_scale, handle, *, topk_indices, topk_weights=None, grad_gate=None,
-    BM=256, BN=256, num_combine_cu=32,
+    BM=256, BN=256, num_combine_cu=32, layout="nt",
 ):
-    """act_fp8[npt,I] E4M3 + act_scale[npt,I//128] fp32 (swiglu-fp8 output), w2_fp8[G,hidden,I] E4M3
-    (down-proj, B_T per expert) + w2_scale[G,hidden//128,I//128] fp32. Returns (out[num_tokens,hidden], _)."""
+    """Forward (nt): act_fp8[npt,I] + act_scale[npt,I//128], w2_fp8[G,hidden,I] (B_T per expert,
+    down-proj) + w2_scale[G,hidden//128,I//128] -> GEMM2 grad down-proj, combine push.
+    Backward L1-dgrad (nn): act_fp8=grad_l1[npt,2I] (row-wise fp8, from swiglu-bwd) + scale[npt,2I//128],
+    w2_fp8=w1[G,2I,hidden] (B[K=2I,N=hidden]) + w2_scale[G,hidden//128,2I//128] -> grad_x[npt,hidden]
+    to l2, combine push -> dx. combine role is bf16-unchanged; grad_gate carries dtw. K(contraction)
+    = act width (I for nt, 2I for nn). Returns (out[num_tokens,hidden], d_topk_w)."""
     assert act_fp8.dtype == torch.float8_e4m3fn
+    assert layout in ("nt", "nn"), f"combine fp8 supports nt/nn, got {layout}"
+    layout_code = {"nt": 0, "nn": 1}[layout]
     tile_to_expert, num_tile_blocks = handle[5], handle[8]
     recv_dst_rank, recv_start_row, recv_count, pool_src_slot = handle[9], handle[10], handle[11], handle[12]
     symm = get_symm_buffer_for_mega_moe()
     sym_buffer = symm.get_sym_buffer()
-    npt, I = act_fp8.shape
-    G, hidden, Kw = w2_fp8.shape
-    assert Kw == I, f"w2 K={Kw} != act I={I}"
+    npt, I = act_fp8.shape  # I = contraction width (down-proj I for nt, 2I for nn)
+    if layout == "nt":
+        G, hidden, Kw = w2_fp8.shape            # w2[G, hidden(out), I(K)]  B_T [N,K]
+        assert Kw == I, f"w2 K={Kw} != act I={I}"
+        weight_flat = w2_fp8.reshape(G * hidden, I).contiguous().view(torch.int8).view(-1)
+    else:  # nn: w1[G, 2I(K), hidden(out)]  B [K,N]
+        G, Kw, hidden = w2_fp8.shape
+        assert Kw == I, f"w1 K={Kw} != act 2I={I}"
+        weight_flat = w2_fp8.reshape(G * Kw, hidden).contiguous().view(torch.int8).view(-1)
     assert hidden == int(symm.hidden) and npt == int(symm.num_max_pool_tokens)
     out_features = hidden
     num_combine_slots = int(symm.num_combine_slots)
@@ -304,7 +319,6 @@ def grouped_gemm_combine_fp8_flydsl_kernel(
     apply_weights = topk_weights is not None
     with_gate = grad_gate is not None
     dummy = num_tile_blocks
-    weight_flat = w2_fp8.reshape(G * hidden, I).contiguous().view(torch.int8).view(-1)
     weight_scale_flat = w2_scale.contiguous().view(-1)
     num_tokens = int(symm.num_tokens)
     output = torch.empty(num_tokens, out_features, dtype=torch.bfloat16, device=act_fp8.device)
@@ -324,6 +338,7 @@ def grouped_gemm_combine_fp8_flydsl_kernel(
         num_experts=int(num_experts), rank=int(symm.rank), num_ranks=int(symm.world),
         num_max_tokens_per_rank=int(symm.num_max_tokens_per_rank),
         apply_weights=bool(apply_weights), with_gate=bool(with_gate),
-        num_combine_cu=int(num_combine_cu), stream=torch.cuda.current_stream(),
+        num_combine_cu=int(num_combine_cu), layout_code=int(layout_code),
+        stream=torch.cuda.current_stream(),
     )
     return output, d_topk_w
